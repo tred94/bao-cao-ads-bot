@@ -177,7 +177,7 @@ DANH_SACH_MODEL_GEMINI = None
 TRANG_THAI_LICH = {}
 KY_TUY_CHINH = None
 DA_BAO_CAO_TRONG_PHIEN = set()
-# Phần báo cáo 8h đã gửi trong phiên (tin tổng / từng tài khoản) để retry không gửi trùng.
+# Phần báo cáo 8h đã gửi trong phiên (từng tài khoản) để retry không gửi trùng.
 PHAN_BAO_CAO_DA_GUI = set()
 
 DASHBOARD_MSG_ID = {}
@@ -1478,16 +1478,19 @@ def tao_bang_so_sanh_text(tieu_de, ds_items, tong_tien_cha):
 
 
 def tao_bang_gom_cum_text(ten_tk, cum_list, tong_tien_tk):
-    lines = [f"📦 TỔNG HỢP THEO CỤM ({ten_tk}) — giá/mess sau VAT, KPI {KPI_MESS:,}đ", "━━━━━━━━━━━━━━━━━━━━"]
+    """Bảng cụm/camp đúng mẫu cũ; mọi số tiền và giá/mess đều SAU VAT."""
+    lines = [f"📦 TỔNG HỢP THEO CỤM ({ten_tk})", "━━━━━━━━━━━━━━━━━━━━"]
     for c_group in cum_list:
         tien, mess = c_group["chi_tieu"], c_group["tin_nhan"]
+        chua_mau_cum = "" if du_mau_ket_luan(tien, mess) else " (chưa đủ mẫu)"
         lines.append(
-            f"{icon_kpi(tien, mess)} CỤM [{c_group['ten_cum']}] ({c_group['so_camp']} camp): sau VAT {tien_vnd(chi_sau_vat(tien))} "
-            f"➔ {mess} mess ({dinh_dang_tien_gon(gia_mess(tien, mess))}/m, vượt KPI {tien_vnd(tien_vuot_kpi(tien, mess))})")
-        for sub in sorted(c_group["ds_camps"], key=lambda x: -tien_vuot_kpi(x["chi_tieu"], x["tin_nhan"])):
+            f"🔷 CỤM [{c_group['ten_cum']}] ({c_group['so_camp']} camp): {tien_vnd(chi_sau_vat(tien))} "
+            f"➔ {mess} mess ({dinh_dang_tien_gon(gia_mess(tien, mess))}/m){chua_mau_cum}")
+        for sub in c_group["ds_camps"]:
+            chua_mau = "" if du_mau_ket_luan(sub["chi_tieu"], sub["tin_nhan"]) else " (chưa đủ mẫu)"
             lines.append(
-                f"   {icon_kpi(sub['chi_tieu'], sub['tin_nhan'])} {sub['ten']}: sau VAT {dinh_dang_tien_gon(chi_sau_vat(sub['chi_tieu']))} "
-                f"➔ {sub['tin_nhan']}m ({dinh_dang_tien_gon(gia_mess(sub['chi_tieu'], sub['tin_nhan']))}/m)")
+                f"   {icon_kpi(sub['chi_tieu'], sub['tin_nhan'])} {sub['ten']}: {dinh_dang_tien_gon(chi_sau_vat(sub['chi_tieu']))} "
+                f"➔ {sub['tin_nhan']}m ({dinh_dang_tien_gon(gia_mess(sub['chi_tieu'], sub['tin_nhan']))}/m){chua_mau}")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
 
@@ -1573,7 +1576,7 @@ def gemini_danh_gia_chuyen_sau(tieu_de, du_lieu_text, chon_ai=None):
         "- Không dùng reach/frequency cấp cụm/campaign (bot không cấp vì cộng trùng người).\n"
         "- CẤM văn vở mở bài/kết bài, CẤM dùng dấu sao (*) hoặc dấu thăng (#).\n"
         "- Đi thẳng vào gạch đầu dòng ngắn gọn, nêu đích danh Tên Cụm/Camp/Nhóm kèm con số cụ thể:\n\n"
-        f"🟢 1. ĐIỂM SÁNG HIỆU QUẢ (ĐẠT KPI <= {KPI_MESS:,}đ/m SAU VAT, ĐỦ MẪU):\n"
+        f"🟢 1. ĐIỂM SÁNG HIỆU QUẢ (ĐẠT KPI <= {KPI_MESS:,}đ/m):\n"
         "• Chỉ rõ Cụm/Camp/Nhóm nào đang gánh team (nêu tiền sau VAT, số Mess, giá/mess sau VAT, CTR, CR) "
         "➔ Khuyến nghị giữ hoặc tăng bao nhiêu % vốn.\n\n"
         "🔴 2. BẮT BỆNH CỤM / CAMP ĐẮT HOẶC 0 MESS (CHỈ RÕ NGUYÊN NHÂN SỐ LIỆU):\n"
@@ -1851,17 +1854,23 @@ def dong_so_du_thap(tong_tb7, tong_hien=None):
 # ==============================================================================
 
 def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_date=None, until_date=None, nhan_tuy_chinh=None, msg_id=None):
-    """Báo cáo: tin tổng Top 5 (tổng BM VND, so kỳ trước/TB7, tiền vượt KPI, điểm sáng,
-    số dư theo ngày, bất thường, trạng thái Sheet) rồi từng tài khoản một tin kèm
-    nhận xét AI kiểu cũ riêng tài khoản. Sheet lỗi vẫn gửi Telegram.
-    Báo cáo 8h đồng bộ lại 3 ngày gần nhất; DONE do caller đánh dấu sau khi hàm này gửi xong toàn bộ."""
+    """Báo cáo đúng mẫu cũ: KHÔNG tin tổng mở đầu, mỗi tài khoản VND có chi tiêu
+    một tin (header 8H & ĐỒNG BỘ SHEET, bảng cụm/camp, AI bắt bệnh 3 phần),
+    nhưng mọi số tiền và giá/mess đều SAU VAT. Backend Top 5 giữ nguyên:
+    ngày VN, KPI sau VAT, so kỳ trước/TB7 đưa vào prompt AI, số dư/bất thường
+    chỉ thêm vài dòng cảnh báo ngắn cuối tin liên quan. Sheet lỗi vẫn gửi Telegram.
+    Báo cáo 8h đồng bộ lại 3 ngày gần nhất; DONE do caller đánh dấu sau khi gửi xong toàn bộ."""
     global BO_NHO_BM
     BO_NHO_BM = quet_danh_sach_tai_khoan()
     if not (since_date and until_date):
         since_date, until_date = xac_dinh_khoang_ngay_tu_preset(khoang_tg)
     ten_ky = nhan_tuy_chinh or lay_nhan_ky_du_lieu(khoang_tg)
-    tieu_de = (f"☀️ BÁO CÁO ADS 8H SÁNG ({ten_ky})" if la_tu_dong_dinh_ky
-               else f"📊 BÁO CÁO TỔNG & AI THỰC CHIẾN ({ten_ky})")
+    if la_tu_dong_dinh_ky or khoang_tg == "yesterday":
+        tieu_de = "☀️ BÁO CÁO 8H SÁNG & ĐỒNG BỘ SHEET (Hôm qua)"
+    elif khoang_tg == "today":
+        tieu_de = "☀️ BÁO CÁO & ĐỒNG BỘ SHEET (Hôm nay)"
+    else:
+        tieu_de = f"☀️ BÁO CÁO & ĐỒNG BỘ SHEET ({ten_ky})"
 
     if la_tu_dong_dinh_ky:
         sync_since = (datetime.strptime(until_date, "%Y-%m-%d").date() - timedelta(days=2)).isoformat()
@@ -1900,65 +1909,37 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
         except Exception as e:
             loi_so_sanh = f"⚠️ Chưa lấy được dữ liệu so sánh kỳ trước/TB7: {_che_secret(e)}"
             log(loi_so_sanh)
-    can_xu_ly, diem_sang = xep_hang_cum(tong_hien, tong_tb7)
 
-    spend, mess = tong_hien["spend"], tong_hien["mess"]
-    lines = [
-        tieu_de,
-        f"📅 Kỳ: {nhan_ky_ngay(since_date, until_date)} | Số tạm chốt lúc {lay_gio_viet_nam().strftime('%H:%M %d/%m/%Y')}",
-        "━━━━━━━━━━━━━━━━━━━━",
-        "🏦 TỔNG BM (VND)",
-        f"• QC {tien_vnd(spend)} + VAT {tien_vnd(spend * THUE_VAT_FB / 100.0)} ➔ sau VAT {tien_vnd(chi_sau_vat(spend))}",
-        f"• {mess:,} mess | giá/mess QC {tien_vnd(gia_mess(spend, mess, sau_vat=False))} | sau VAT {tien_vnd(gia_mess(spend, mess))} "
-        f"(KPI sau VAT {KPI_MESS:,}đ) | {tong_hien['cmt']:,} cmt | vượt KPI tổng {tien_vnd(tien_vuot_kpi(spend, mess))}",
-    ]
+    # Ngữ cảnh Top 5 đưa vào prompt AI (không hiện thành tin tổng riêng).
+    boi_canh_ai = ""
     if tong_truoc is not None:
-        # Kỳ hiện tại quy về /ngày khi kỳ >1 ngày để so công bằng với TB7/ngày.
+        spend, mess = tong_hien["spend"], tong_hien["mess"]
         hien_ngay = {"spend": spend / so_ngay_ky, "mess": mess / so_ngay_ky}
-        lines.append(dong_so_sanh_ky("So kỳ trước", hien_ngay, {"spend": tong_truoc["spend"] / so_ngay_ky, "mess": tong_truoc["mess"] / so_ngay_ky}))
-        lines.append(dong_so_sanh_ky("So TB 7 ngày/ngày", hien_ngay, tong_tb7, so_ngay_truoc=7))
-    elif loi_so_sanh:
-        lines.append(loi_so_sanh)
+        boi_canh_ai = ("\nBối cảnh toàn BM (số bot đã tính, chỉ để nhận xét, không chép thành mục riêng):\n"
+                       + dong_so_sanh_ky("So kỳ trước", hien_ngay,
+                                         {"spend": tong_truoc["spend"] / so_ngay_ky, "mess": tong_truoc["mess"] / so_ngay_ky})
+                       + "\n" + dong_so_sanh_ky("So TB 7 ngày/ngày", hien_ngay, tong_tb7, so_ngay_truoc=7))
 
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append("🔴 CẦN XỬ LÝ (theo tiền vượt KPI, đủ mẫu)")
-    if can_xu_ly:
-        for g in can_xu_ly[:5]:
-            lines.append(f"• Cụm [{g['ten_cum']}]: sau VAT {tien_vnd(chi_sau_vat(g['chi_tieu']))}, {g['tin_nhan']} mess, "
-                         f"giá/mess sau VAT {tien_vnd(gia_mess(g['chi_tieu'], g['tin_nhan']))}, vượt KPI {tien_vnd(g['vuot_kpi'])}")
-    else:
-        lines.append("• Không cụm nào vượt KPI ở mẫu đủ lớn.")
-    lines.append("🟢 ĐIỂM SÁNG / ỨNG VIÊN TĂNG VỐN")
-    if diem_sang:
-        for g in diem_sang[:3]:
-            on_dinh = ", ổn định TB7" if g["on_dinh_tb7"] else ""
-            lines.append(f"• Cụm [{g['ten_cum']}]: {g['tin_nhan']} mess, giá/mess sau VAT {tien_vnd(gia_mess(g['chi_tieu'], g['tin_nhan']))}{on_dinh}")
-    else:
-        lines.append("• Chưa cụm nào đạt KPI với mẫu đủ lớn.")
-    lines.append("💰 SỐ DƯ THẤP (theo ngày chạy còn lại)")
-    lines.extend(dong_so_du_thap(tong_tb7, tong_hien))
-    if tong_hien["bat_thuong"] or tong_hien["ngoai_te"]:
-        lines.append("⚠️ BẤT THƯỜNG")
-        lines.extend(f"• {x}" for x in tong_hien["bat_thuong"][:8])
-        for tk_info, sp, ms in tong_hien["ngoai_te"]:
-            lines.append(f"• {tk_info['ten']} ({tk_info.get('currency')}): chi {sp:,.2f} {tk_info.get('currency')}, {ms} mess — không cộng tổng VND")
-    lines.append("━━━━━━━━━━━━━━━━━━━━")
-    lines.append(msg_sheet)
-    lines.append(f"ℹ️ {DINH_NGHIA_MESS}. ⚪/chưa đủ mẫu: chi sau VAT < {MAU_TOI_THIEU_CHI_SAU_VAT:,}đ và mess < {MAU_TOI_THIEU_MESS}.")
-
-    # Nhận xét AI kiểu cũ: riêng từng tài khoản (8h và báo cáo tay today/yesterday/custom).
-    # Tin tổng Top 5 ở trên không kèm AI toàn BM nữa; mỗi tài khoản VND có chi tiêu
-    # nhận một tin riêng gồm số liệu + bảng cụm + AI bắt bệnh riêng tài khoản đó.
     ds_tk_co_chi = [idx for idx in BO_NHO_BM
                     if BO_NHO_BM[idx].get("currency", "VND") == "VND"
                     and ket_qua_tk[idx]["tong_tien_tk"] > 0]
     ds_tk_0_chi = [BO_NHO_BM[idx]["ten"] for idx in BO_NHO_BM
                    if BO_NHO_BM[idx].get("currency", "VND") == "VND"
                    and ket_qua_tk[idx]["tong_tien_tk"] <= 0]
+
+    # Cảnh báo ngắn gắn cuối tin tài khoản cuối (không làm phình mẫu chính).
+    canh_bao_cuoi = []
+    if not ok_sheet or "chưa có xác nhận đối soát" in msg_sheet:
+        canh_bao_cuoi.append(msg_sheet)
+    for dong in dong_so_du_thap(tong_tb7, tong_hien):
+        if "tất cả còn trên ngưỡng" not in dong:
+            canh_bao_cuoi.append("💰 Số dư thấp " + dong.lstrip("• "))
     if ds_tk_0_chi:
-        lines.append("• Tài khoản 0 chi tiêu trong kỳ: " + ", ".join(ds_tk_0_chi))
-    if ds_tk_co_chi:
-        lines.append(f"👇 Nhận xét AI riêng từng tài khoản ({len(ds_tk_co_chi)} tài khoản) ở các tin tiếp theo.")
+        canh_bao_cuoi.append("• Tài khoản 0 chi tiêu trong kỳ: " + ", ".join(ds_tk_0_chi))
+    for tk_info, sp, ms in tong_hien["ngoai_te"]:
+        canh_bao_cuoi.append(f"• {tk_info['ten']} ({tk_info.get('currency')}): chi {sp:,.2f} {tk_info.get('currency')}, {ms} mess — không cộng tổng VND")
+    if loi_so_sanh:
+        canh_bao_cuoi.append(loi_so_sanh)
 
     nut = [
         [{"text": "💳 Chi Tiết Tài Khoản", "callback_data": "MENU_ACCOUNTS"},
@@ -1981,10 +1962,12 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
         if la_tu_dong_dinh_ky:
             PHAN_BAO_CAO_DA_GUI.add(khoa)
 
-    # Tin tổng mở đầu; nút bấm để ở tin cuối cùng (tin tài khoản cuối hoặc tin tổng nếu không có).
-    _gui_phan("tong", "\n".join(lines),
-              nut_phan=None if ds_tk_co_chi else nut,
-              msg_id_phan=None if la_tu_dong_dinh_ky else msg_id)
+    if not ds_tk_co_chi:
+        # Không tài khoản VND nào có chi tiêu: một tin gọn, không gọi AI.
+        dong = [tieu_de, "• Không tài khoản VND nào có chi tiêu trong kỳ."] + canh_bao_cuoi
+        _gui_phan("canh_bao", "\n".join(dong), nut_phan=nut,
+                  msg_id_phan=None if la_tu_dong_dinh_ky else msg_id)
+        return
 
     for thu_tu, idx in enumerate(ds_tk_co_chi, 1):
         if la_tu_dong_dinh_ky and (since_date, until_date, f"tk:{idx}") in PHAN_BAO_CAO_DA_GUI:
@@ -1997,27 +1980,27 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
                             + ", ".join(du_lieu["ds_camp_active_0_chi"][:3]))
         mo_dau = (
             f"{tieu_de}\n"
-            f"💳 TK {thu_tu}/{len(ds_tk_co_chi)}: {tk_info['ten']}\n"
-            f"📅 Kỳ: {nhan_ky_ngay(since_date, until_date)}\n"
+            f"💳 TK: {tk_info['ten']}\n"
             f"🔥 Chi phí QC: {tien_vnd(tong_qc)} | 🧾 Thuế ({THUE_VAT_FB}%): +{tien_vnd(tong_qc * THUE_VAT_FB / 100.0)}\n"
-            f"💰 TỔNG SAU VAT: {tien_vnd(chi_sau_vat(tong_qc))} | 💬 {tong_mess} mess "
-            f"(giá/mess QC {tien_vnd(gia_mess(tong_qc, tong_mess, sau_vat=False))} | "
-            f"sau VAT {tien_vnd(gia_mess(tong_qc, tong_mess))}, KPI sau VAT {KPI_MESS:,}đ, "
-            f"vượt KPI {tien_vnd(tien_vuot_kpi(tong_qc, tong_mess))})\n"
-            + ("⚠️ " + "\n⚠️ ".join(canh_bao) + "\n" if canh_bao else "")
+            f"💰 TỔNG CHI PHÍ: {tien_vnd(chi_sau_vat(tong_qc))} | 💬 {tong_mess} mess ({tien_vnd(gia_mess(tong_qc, tong_mess))}/m)\n"
         )
         bang_gon = tao_bang_gom_cum_text(tk_info["ten"], du_lieu["cum_list"], tong_qc)
         try:
             nhan_xet_tk = gemini_danh_gia_chuyen_sau(
-                f"{tk_info['ten']} ({ten_ky})", tao_du_lieu_3_tang_cho_ai(du_lieu))
+                f"{tk_info['ten']} ({ten_ky})", tao_du_lieu_3_tang_cho_ai(du_lieu) + boi_canh_ai)
             if not nhan_xet_tk or "Không kết nối được AI" in nhan_xet_tk:
                 nhan_xet_tk = "⚠️ AI chưa nhận xét được cho tài khoản này (không kết nối được AI)."
         except Exception as e:
             log(f"AI nhận xét lỗi ở tài khoản {tk_info['ten']}: {_che_secret(e)}")
             nhan_xet_tk = "⚠️ AI chưa nhận xét được cho tài khoản này."
-        _gui_phan(f"tk:{idx}", mo_dau + "\n" + bang_gon + "\n\n" + nhan_xet_tk,
-                  nut_phan=nut if thu_tu == len(ds_tk_co_chi) else None)
-
+        van_ban = mo_dau + "\n" + bang_gon + "\n\n" + nhan_xet_tk
+        if canh_bao:
+            van_ban += "\n⚠️ " + "\n⚠️ ".join(canh_bao)
+        if thu_tu == len(ds_tk_co_chi) and canh_bao_cuoi:
+            van_ban += "\n━━━━━━━━━━━━━━━━━━━━\n" + "\n".join(canh_bao_cuoi)
+        _gui_phan(f"tk:{idx}", van_ban,
+                  nut_phan=nut if thu_tu == len(ds_tk_co_chi) else None,
+                  msg_id_phan=msg_id if (not la_tu_dong_dinh_ky and thu_tu == 1) else None)
 
 def da_bao_cao_xuyen_phien(ma_ngay_gio):
     if ma_ngay_gio in DA_BAO_CAO_TRONG_PHIEN:
