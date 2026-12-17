@@ -6,6 +6,7 @@ import calendar
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 # ==============================================================================
 # 🛠️ KHU VỰC CẤU HÌNH HỆ THỐNG
@@ -33,6 +34,134 @@ HTTP = requests.Session()
 ADAPTER = requests.adapters.HTTPAdapter(pool_connections=20, pool_maxsize=20, max_retries=2)
 HTTP.mount("https://", ADAPTER)
 HTTP.mount("http://", ADAPTER)
+
+# --- Tiện ích độ tin cậy: log an toàn, retry/backoff, lỗi FB, pagination ---
+class LoiFB(Exception):
+    """Lỗi Facebook API (phân biệt với 'không có dữ liệu')."""
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def _che_secret(text):
+    out = str(text)
+    for secret in (FB_TOKEN, TELE_TOKEN, GEMINI_KEY, OPENAI_KEY, SHEET_WEBHOOK_URL):
+        if secret and len(secret) > 8:
+            out = out.replace(secret, "***")
+    out = re.sub(r"(access_token|input_token|api_key|key)=[^&\s]+", r"\1=***", out)
+    out = re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***", out)
+    return out
+
+
+def log(message):
+    try:
+        ts = lay_gio_viet_nam().strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts} VN] {_che_secret(message)}", flush=True)
+
+
+def _thoi_gian_cho_backoff(lan_loi, retry_after=None):
+    """Backoff tăng dần 2/5/15/30s, tôn trọng Retry-After (trần 60s)."""
+    try:
+        if retry_after is not None and float(retry_after) > 0:
+            return min(60.0, float(retry_after))
+    except (TypeError, ValueError):
+        pass
+    return [2, 5, 15, 30][min(max(int(lan_loi), 0), 3)]
+
+
+def _http_get_json(url, params=None, headers=None, timeout=20, so_lan_thu=3):
+    """GET JSON có retry/backoff cho 429/5xx và lỗi mạng. Không log URL/token."""
+    loi_cuoi = None
+    for lan in range(so_lan_thu):
+        try:
+            r = HTTP.get(url, params=params, headers=headers, timeout=timeout)
+            if r.status_code in (429, 500, 502, 503, 504) and lan < so_lan_thu - 1:
+                cho = _thoi_gian_cho_backoff(lan, r.headers.get("Retry-After"))
+                log(f"HTTP {r.status_code}, thử lại sau {cho:.0f}s (lần {lan + 2}/{so_lan_thu})")
+                time.sleep(cho)
+                continue
+            try:
+                return r.json()
+            except ValueError:
+                raise RuntimeError(f"Phản hồi không phải JSON (HTTP {r.status_code})")
+        except requests.RequestException as e:
+            loi_cuoi = e
+            if lan < so_lan_thu - 1:
+                cho = _thoi_gian_cho_backoff(lan)
+                log(f"Lỗi mạng khi GET, thử lại sau {cho:.0f}s: {_che_secret(e)}")
+                time.sleep(cho)
+    raise RuntimeError(f"Lỗi kết nối sau {so_lan_thu} lần thử: {_che_secret(loi_cuoi)}")
+
+
+def _fb_get_all(url, params=None, timeout=20, max_pages=50):
+    """Đọc hết pagination của Graph API; lỗi FB -> LoiFB, không trả [] giả."""
+    headers = {"Authorization": f"Bearer {FB_TOKEN}"}
+    params = dict(params or {})
+    params.pop("access_token", None)
+    rows, next_url, page = [], url, 0
+    while next_url:
+        page += 1
+        if page > max_pages:
+            raise LoiFB(f"Dữ liệu vượt giới hạn an toàn pagination ({max_pages} trang), dừng để tránh báo cáo thiếu số.")
+        resp = _http_get_json(next_url, params=params if page == 1 else None, headers=headers, timeout=timeout)
+        if not isinstance(resp, dict):
+            raise LoiFB("Facebook trả phản hồi không đúng định dạng.")
+        if "error" in resp:
+            err = resp.get("error") or {}
+            raise LoiFB(f"Lỗi FB API (mã {err.get('code', '?')}): {err.get('message', 'Không rõ')}", code=err.get("code"))
+        rows.extend(resp.get("data") or [])
+        next_url = ((resp.get("paging") or {}).get("next") or "").strip() or None
+        if next_url:
+            # Bỏ access_token khỏi URL phân trang, dùng header Authorization.
+            parts = urlsplit(next_url)
+            query = [(k, v) for k, v in parse_qsl(parts.query) if k != "access_token"]
+            next_url = urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+    return rows
+
+
+def gui_canh_bao_telegram(van_ban):
+    if not TELE_TOKEN or not CHAT_ID:
+        return False
+    try:
+        r = HTTP.post(
+            f"https://api.telegram.org/bot{TELE_TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": van_ban[:3800]},
+            timeout=10,
+        ).json()
+        return bool(r.get("ok"))
+    except Exception as e:
+        log(f"Không gửi được cảnh báo Telegram: {_che_secret(e)}")
+        return False
+
+
+def kiem_tra_han_fb_token():
+    """Cảnh báo nếu FB token còn <7 ngày. Lỗi kiểm tra không làm chết bot."""
+    if not FB_TOKEN:
+        return
+    try:
+        resp = _http_get_json(
+            "https://graph.facebook.com/v21.0/debug_token",
+            params={"input_token": FB_TOKEN},
+            headers={"Authorization": f"Bearer {FB_TOKEN}"},
+            timeout=10, so_lan_thu=1,
+        )
+        data = (resp or {}).get("data") or {}
+        expires_at = data.get("expires_at")
+        if not expires_at:
+            log("Kiểm tra hạn FB token: không lấy được expires_at (có thể là token không hết hạn).")
+            return
+        con_lai = expires_at - time.time()
+        log(f"Kiểm tra hạn FB token: còn khoảng {con_lai / 86400:.1f} ngày.")
+        if con_lai < 7 * 86400:
+            gui_canh_bao_telegram(
+                f"⚠️ FB_ACCESS_TOKEN sắp hết hạn: còn khoảng {max(con_lai, 0) / 86400:.1f} ngày. "
+                "Hãy thay token mới trong GitHub Secrets trước khi bot ngừng báo cáo."
+            )
+    except Exception as e:
+        log(f"Không kiểm tra được hạn FB token (bỏ qua): {_che_secret(e)}")
+
 
 BO_NHO_BM = {}
 BO_NHO_TK = {}
@@ -233,7 +362,9 @@ def gui_hoac_sua_menu(chat_id, van_ban, nut_bam=None, msg_id=None, giu_co_dinh=F
             payload = {"chat_id": chat_id, "text": p}
             if idx == len(cac_phan) - 1:
                 payload["reply_markup"] = {"inline_keyboard": nut_bam} if nut_bam else BAN_PHIM_CO_DINH
-            HTTP.post(url, json=payload, timeout=10)
+            r_gui = HTTP.post(url, json=payload, timeout=10).json()
+            if not r_gui.get("ok"):
+                raise RuntimeError(f"Telegram từ chối gửi tin: {r_gui.get('description', 'Không rõ')}")
         return
 
     don_dep_tin_nhan_phu(chat_id)
@@ -546,8 +677,12 @@ def phan_tich_lenh_nap_tien(text_raw):
 def day_lenh_nap_tien_len_sheet(lenh_nap):
     if not SHEET_WEBHOOK_URL:
         return False, "⚠️ Chưa có SHEET_WEBHOOK_URL trong GitHub Secrets."
+    payload = dict(lenh_nap)
+    payload.setdefault("request_id", f"nap-{payload.get('cluster')}-{payload.get('ngay')}-{payload.get('amount')}-{payload.get('mode')}")
     try:
-        r = HTTP.post(SHEET_WEBHOOK_URL, json=lenh_nap, timeout=30, allow_redirects=True).json()
+        r = HTTP.post(SHEET_WEBHOOK_URL, json=payload, timeout=30, allow_redirects=True).json()
+        if r.get("status") in ("duplicate", "already_processed"):
+            return True, "ℹ️ Lệnh nạp này đã được ghi nhận trước đó (trùng request_id), không nạp lại."
         if r.get("status") == "success":
             che_do_txt = "Ghi đè thành" if r.get("mode") == "set" else "Cộng thêm"
             dau = "+" if r.get("amount", 0) >= 0 and r.get("mode") != "set" else ""
@@ -569,7 +704,8 @@ def day_lenh_nap_tien_len_sheet(lenh_nap):
             return True, msg
         return False, f"⚠️ {r.get('message', 'Lỗi không xác định từ Google Sheet')}"
     except Exception as e:
-        return False, f"⚠️ Lỗi kết nối Google Sheet: {e}"
+        log(f"Lỗi nạp tiền lên Sheet (request_id={payload.get('request_id')}): {_che_secret(e)}")
+        return False, "⚠️ Lỗi kết nối Google Sheet khi nạp tiền. Kiểm tra Sheet trước khi gõ lại để tránh nạp trùng."
 
 
 def xac_dinh_khoang_ngay_tu_preset(che_do):
@@ -607,12 +743,8 @@ def _quet_ngay_mot_tk(tk_id, since_ymd, until_ymd):
         "time_range": json.dumps({"since": since_ymd, "until": until_ymd}),
         "fields": "campaign_name,spend,actions,date_start",
         "limit": 1000,
-        "access_token": FB_TOKEN,
     }
-    try:
-        return HTTP.get(url_ins, params=params, timeout=20).json().get("data", [])
-    except Exception:
-        return []
+    return _fb_get_all(url_ins, params=params, timeout=20)
 
 
 def dong_bo_khoang_ngay_len_sheet(since_ymd, until_ymd):
@@ -627,12 +759,22 @@ def dong_bo_khoang_ngay_len_sheet(since_ymd, until_ymd):
     cum_theo_ngay = {}
 
     with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = [
-            executor.submit(_quet_ngay_mot_tk, tk_info["id"], since_ymd, until_ymd)
+        futures = {
+            executor.submit(_quet_ngay_mot_tk, tk_info["id"], since_ymd, until_ymd): tk_info
             for tk_info in BO_NHO_BM.values()
-        ]
+        }
+        loi_tk = []
+        ket_qua_quet = []
         for fut in as_completed(futures):
-            for row in fut.result():
+            try:
+                ket_qua_quet.append(fut.result())
+            except Exception as e:
+                loi_tk.append(f"{futures[fut].get('ten', futures[fut].get('id'))}: {_che_secret(e)}")
+        if loi_tk:
+            log("Không đồng bộ Sheet vì lỗi FB: " + " | ".join(loi_tk))
+            return False, "⚠️ Không đồng bộ Sheet vì lỗi Facebook API ở tài khoản:\n• " + "\n• ".join(loi_tk) + "\nSố liệu chưa được ghi để tránh Sheet sai (0đ giả)."
+        for rows in ket_qua_quet:
+            for row in rows:
                 spend = int(float(row.get("spend", 0)))
                 if spend <= 0:
                     continue
@@ -709,7 +851,8 @@ def dong_bo_khoang_ngay_len_sheet(since_ymd, until_ymd):
                 )
             return False, f"⚠️ HTTP Status: {r.status_code}"
     except Exception as e:
-        return False, f"⚠️ Lỗi kết nối Google Sheet: {e}"
+        log(f"Lỗi đồng bộ Sheet: {_che_secret(e)}")
+        return False, "⚠️ Lỗi kết nối Google Sheet khi đồng bộ."
 
 
 # ==============================================================================
@@ -847,17 +990,13 @@ def quet_danh_sach_tai_khoan():
     params = {
         "fields": "id,name,account_status,disable_reason,amount_spent,balance,spend_cap,ad_trust_dsl,currency",
         "limit": 200,
-        "access_token": FB_TOKEN,
     }
-    resp = HTTP.get(url, params=params, timeout=20).json()
-    if "error" in resp:
-        msg = resp["error"].get("message", "Lỗi không xác định")
-        raise Exception(f"Lỗi FB Token: {msg}")
+    ds_acc = _fb_get_all(url, params=params, timeout=20)
 
     ds_tk = {}
     icon_map = {1: "🟢", 2: "🔴", 3: "🟡", 7: "🟠", 9: "⏳"}
     status_text_map = {1: "Hoạt động", 2: "Vô hiệu hóa", 3: "Nợ cước / Lỗi thẻ", 7: "Đang duyệt", 9: "Ân hạn nợ"}
-    for idx, acc in enumerate(resp.get("data", [])):
+    for idx, acc in enumerate(ds_acc):
         tk_idx = str(idx)
         st_code = acc.get("account_status", 1)
         currency = acc.get("currency", "VND")
@@ -890,12 +1029,11 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
     url_camp = f"https://graph.facebook.com/v21.0/{ma_tk}/campaigns"
     url_ins = f"https://graph.facebook.com/v21.0/{ma_tk}/insights"
 
-    params_camp = {"fields": "id,name,effective_status", "limit": 500, "access_token": FB_TOKEN}
+    params_camp = {"fields": "id,name,effective_status", "limit": 500}
     params_ins = {
         "level": "ad",
         "fields": "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,spend,reach,impressions,frequency,cpm,clicks,ctr,cpc,actions,video_thruplay_watched_actions",
         "limit": 500,
-        "access_token": FB_TOKEN,
     }
     if since_date and until_date:
         params_ins["time_range"] = json.dumps({"since": since_date, "until": until_date})
@@ -903,18 +1041,11 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
         params_ins["date_preset"] = khoang_tg if khoang_tg != "custom" else "today"
 
     with ThreadPoolExecutor(max_workers=2) as ex:
-        f_camp = ex.submit(HTTP.get, url_camp, params=params_camp, timeout=20)
-        f_ins = ex.submit(HTTP.get, url_ins, params=params_ins, timeout=25)
-        try:
-            r_camp = f_camp.result().json()
-        except Exception:
-            r_camp = {}
-        try:
-            r_ins = f_ins.result().json()
-        except Exception:
-            r_ins = {}
+        f_camp = ex.submit(_fb_get_all, url_camp, params_camp, 20)
+        f_ins = ex.submit(_fb_get_all, url_ins, params_ins, 25)
+        ds_camp_goc = f_camp.result()
+        ds_ins = f_ins.result()
 
-    ds_camp_goc = r_camp.get("data", []) if "error" not in r_camp else []
     tong_so_camp = len(ds_camp_goc)
     so_camp_active = sum(1 for c in ds_camp_goc if c.get("effective_status") == "ACTIVE")
     trang_thai_camp = {c["id"]: ("🟢 Đang bật" if c.get("effective_status") == "ACTIVE" else "⚪ Đã tắt") for c in ds_camp_goc}
@@ -922,7 +1053,7 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
     camps_raw = {}
     tong_tien_tk, tong_mess_tk = 0, 0
 
-    for row in r_ins.get("data", []):
+    for row in ds_ins:
         spend = int(float(row.get("spend", 0)))
         if spend <= 0:
             continue
@@ -1064,15 +1195,19 @@ def rà_soat_chi_tieu_bm(che_do="this_month", since_date=None, until_date=None, 
             executor.submit(tai_du_lieu_5_tang, tk_info["id"], che_do, since_date, until_date): tk_idx
             for tk_idx, tk_info in BO_NHO_BM.items()
         }
+        loi_tk = []
         for fut in as_completed(f_map):
             tk_idx = f_map[fut]
             try:
                 ket_qua_tk[tk_idx] = fut.result()
-            except Exception:
-                pass
+            except Exception as e:
+                loi_tk.append(f"{BO_NHO_BM[tk_idx].get('ten', tk_idx)}: {_che_secret(e)}")
+        if loi_tk:
+            return ("⚠️ Không rà soát được vì lỗi Facebook API:\n• " + "\n• ".join(loi_tk),
+                    [[{"text": "⬅️ Quay lại", "callback_data": "MENU_AUDIT"}]])
 
     for tk_idx, tk_info in BO_NHO_BM.items():
-        du_lieu_tk = ket_qua_tk.get(tk_idx) or tai_du_lieu_5_tang(tk_info["id"], che_do, since_date, until_date)
+        du_lieu_tk = ket_qua_tk[tk_idx]
         spend = du_lieu_tk["tong_tien_tk"]
         mess = du_lieu_tk["tong_mess_tk"]
         cmt = sum(c["binh_luan"] for c in du_lieu_tk["camps_list"])
@@ -1235,7 +1370,7 @@ def tim_model_gemini():
     if DANH_SACH_MODEL_GEMINI:
         return DANH_SACH_MODEL_GEMINI
     try:
-        res = HTTP.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_KEY}", timeout=8).json()
+        res = HTTP.get("https://generativelanguage.googleapis.com/v1beta/models", headers={"x-goog-api-key": GEMINI_KEY}, timeout=8).json()
         ds = [
             m.get("name", "")
             for m in res.get("models", [])
@@ -1257,7 +1392,8 @@ def goi_gemini_api(prompt_text):
     for m in tim_model_gemini():
         try:
             r = HTTP.post(
-                f"https://generativelanguage.googleapis.com/v1beta/{m}:generateContent?key={GEMINI_KEY}",
+                f"https://generativelanguage.googleapis.com/v1beta/{m}:generateContent",
+                headers={"x-goog-api-key": GEMINI_KEY},
                 json=payload,
                 timeout=20,
             ).json()
@@ -1488,20 +1624,25 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
             executor.submit(tai_du_lieu_5_tang, tk_info["id"], khoang_tg, since_date, until_date): tk_idx
             for tk_idx, tk_info in BO_NHO_BM.items()
         }
+        loi_tk = []
         for fut in as_completed(f_map):
             tk_idx = f_map[fut]
             try:
                 ket_qua_tk[tk_idx] = fut.result()
-            except Exception:
-                pass
-        _, msg_sheet = f_sheet.result()
+            except Exception as e:
+                loi_tk.append(f"{BO_NHO_BM[tk_idx].get('ten', tk_idx)}: {_che_secret(e)}")
+        ok_sheet, msg_sheet = f_sheet.result()
+        if loi_tk:
+            raise LoiFB("Lỗi Facebook API ở tài khoản: " + " | ".join(loi_tk))
+        if la_tu_dong_dinh_ky and not ok_sheet:
+            raise RuntimeError(msg_sheet)
 
     tong_qc_bm, tong_mess_bm = 0, 0
     cac_khoi_tk = []
     du_lieu_ai_toan_bm = []
 
     for tk_idx, tk_info in BO_NHO_BM.items():
-        du_lieu = ket_qua_tk.get(tk_idx) or tai_du_lieu_5_tang(tk_info["id"], khoang_tg, since_date, until_date)
+        du_lieu = ket_qua_tk[tk_idx]
         if du_lieu["so_camp_co_tieu_tien"] > 0:
             tong_qc = du_lieu["tong_tien_tk"]
             thue_tk = int(tong_qc * (THUE_VAT_FB / 100.0))
@@ -1582,13 +1723,27 @@ def danh_dau_da_bao_cao_xuyen_phien(ma_ngay_gio):
         pass
 
 
+_LAN_THU_BAO_CAO_CUOI = {}
+
+
 def kiem_tra_den_gio_bao_cao_tu_dong():
     now_vn = lay_gio_viet_nam()
     ma_ngay_gio = now_vn.strftime("%Y-%m-%d_%H")
     if now_vn.hour == GIO_BAO_CAO_SANG and now_vn.minute <= 20:
-        if not da_bao_cao_xuyen_phien(ma_ngay_gio):
-            danh_dau_da_bao_cao_xuyen_phien(ma_ngay_gio)
+        if da_bao_cao_xuyen_phien(ma_ngay_gio):
+            return
+        lan_cuoi = _LAN_THU_BAO_CAO_CUOI.get(ma_ngay_gio, 0)
+        if time.time() - lan_cuoi < 300:
+            return
+        _LAN_THU_BAO_CAO_CUOI[ma_ngay_gio] = time.time()
+        try:
             chay_bao_cao_tu_dong("yesterday", la_tu_dong_dinh_ky=True)
+        except Exception as e:
+            log(f"Báo cáo 8h thất bại, sẽ thử lại sau 5 phút: {_che_secret(e)}")
+            gui_canh_bao_telegram(f"⚠️ Báo cáo 8h sáng chưa gửi được: {_che_secret(e)}\nBot sẽ thử lại trong khung 8:00-8:20.")
+            return
+        danh_dau_da_bao_cao_xuyen_phien(ma_ngay_gio)
+        log(f"Đã gửi báo cáo 8h và đánh dấu DONE {ma_ngay_gio}.")
 
 
 def xu_ly_ket_qua_chon_lich(cid, msg_id, target):
@@ -1610,302 +1765,370 @@ def xu_ly_ket_qua_chon_lich(cid, msg_id, target):
 # ==============================================================================
 # 7. VÒNG LẶP TRỰC CHIẾN 24/7 SIÊU TỐC
 # ==============================================================================
-def chay_vong_lap_truc_chien_247(offset_ban_dau=0):
+def xu_ly_mot_update(update):
     global AI_UU_TIEN, KY_TUY_CHINH
+
+    log(f"Nhận update_id={update.get('update_id')}")
+    if "message" in update and "text" in update["message"]:
+        msg_obj = update["message"]
+        cid = msg_obj["chat"]["id"]
+        if str(cid) != str(CHAT_ID):
+            return
+        user_msg_id = msg_obj["message_id"]
+        text_raw = msg_obj["text"].strip()
+        text_in = text_raw.lower()
+
+        xoa_tin_nhan_an_toan(cid, user_msg_id)
+        active_mid = DASHBOARD_MSG_ID.get(str(cid))
+
+        if text_in in ["/start", "/menu", "menu"]:
+            gui_ban_phim_co_dinh(cid)
+
+        # 1. KIỂM TRA LỆNH XEM SỐ DƯ TỪNG CỤM (VD: /sodu, sodu, sodu H, sodu T)
+        lenh_sodu = phan_tich_lenh_kiem_tra_so_du(text_raw)
+        if lenh_sodu:
+            gui_hoac_sua_menu(cid, "⏳ Đang đọc bảng Thống Kê Ngân Sách từng Cụm từ Google Sheet...", None, active_mid)
+            van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(
+                lenh_sodu["month"], lenh_sodu["year"], lenh_sodu["cluster"]
+            )
+            gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, DASHBOARD_MSG_ID.get(str(cid)))
+            return
+        # 2. KIỂM TRA LỆNH NẠP TIỀN CHO CỤM (VD: nap H 2tr, nap T 3tr)
+        lenh_nap = phan_tich_lenh_nap_tien(text_raw)
+        if lenh_nap and "error" not in lenh_nap:
+            lenh_nap["request_id"] = f"tg-{cid}-{update.get('update_id')}"
+        if lenh_nap:
+            nut_back_nap = [
+                [{"text": "💰 Xem Số Dư Tất Cả Các Cụm", "callback_data": "CHECK_BALANCE"}],
+                [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
+            ]
+            if "error" in lenh_nap:
+                gui_hoac_sua_menu(cid, lenh_nap["error"], nut_back_nap, active_mid)
+            else:
+                gui_hoac_sua_menu(
+                    cid,
+                    f"⏳ Đang nạp {lenh_nap['amount']:,}đ vào Cụm [{lenh_nap['cluster']}] và cộng sang Tab Tổng...",
+                    None,
+                    active_mid,
+                )
+                _, msg_kq_nap = day_lenh_nap_tien_len_sheet(lenh_nap)
+                gui_hoac_sua_menu(cid, msg_kq_nap, nut_back_nap, DASHBOARD_MSG_ID.get(str(cid)))
+            return
+        # 3. KIỂM TRA NGÀY TÙY CHỈNH
+        kq_ngay = phan_tich_ngay_tuy_chinh(text_raw)
+        if kq_ngay:
+            KY_TUY_CHINH = kq_ngay
+            hien_menu_chon_luong_cho_ngay_tuy_chinh(cid, active_mid)
+            return
+        # 4. CÁC LUỒNG MENU CHÍNH
+        if text_in in ["/start", "/menu", "menu", "💳 danh sách tài khoản"]:
+            hien_luong_1_ds_tai_khoan(cid, active_mid)
+        elif text_in in ["/baocao", "📊 báo cáo tổng (4 tk)"]:
+            hien_luong_2_bao_cao_tong(cid, active_mid)
+        elif text_in in ["/rasoat", "💰 rà soát ngân sách"]:
+            hien_luong_3_ra_soat_ngan_sach(cid, active_mid)
+        elif text_in in ["/congno", "🏦 công nợ & cài đặt"]:
+            hien_luong_4_cong_no_va_cai_dat(cid, active_mid)
+        elif text_in in ["/sheet"]:
+            s_d, u_d = xac_dinh_khoang_ngay_tu_preset("this_month")
+            gui_hoac_sua_menu(cid, f"⏳ Đang đồng bộ đa luồng ({s_d} ➔ {u_d}) vào Google Sheet...", None, active_mid)
+            _, msg_sh = dong_bo_khoang_ngay_len_sheet(s_d, u_d)
+            nut_sh = [
+                [{"text": "💰 Xem Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"}],
+                [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
+            ]
+            gui_hoac_sua_menu(cid, msg_sh, nut_sh, DASHBOARD_MSG_ID.get(str(cid)))
+        elif text_in in ["/lich"]:
+            TRANG_THAI_LICH[cid] = {"start": None}
+            hien_bang_lich(cid, active_mid, target="CUSTOM_HUB")
+        else:
+            gui_ban_phim_co_dinh(cid)
+            hien_luong_1_ds_tai_khoan(cid, active_mid)
+
+    elif "callback_query" in update:
+        cb = update["callback_query"]
+        cid = cb["message"]["chat"]["id"]
+        if str(cid) != str(CHAT_ID):
+            return
+        msg_id = cb["message"]["message_id"]
+        DASHBOARD_MSG_ID[str(cid)] = msg_id
+        parts = cb["data"].strip().split("|")
+        lenh = parts[0]
+
+        try:
+            HTTP.post(
+                f"https://api.telegram.org/bot{TELE_TOKEN}/answerCallbackQuery",
+                json={"callback_query_id": cb["id"]},
+                timeout=3,
+            )
+        except Exception:
+            pass
+
+        if lenh == "CAL_IGNORE":
+            return
+        elif lenh == "CHECK_BALANCE":
+            now_vn = lay_gio_viet_nam()
+            m_b = int(parts[1]) if len(parts) > 1 else now_vn.month
+            y_b = int(parts[2]) if len(parts) > 2 else now_vn.year
+            gui_hoac_sua_menu(cid, f"⏳ Đang đọc Số dư Ngân sách các Cụm (Tháng {m_b:02d}/{y_b})...", None, msg_id)
+            van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(m_b, y_b)
+            gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, msg_id)
+
+        elif lenh == "SODU_CUM":
+            ten_c, m_b, y_b = parts[1], int(parts[2]), int(parts[3])
+            gui_hoac_sua_menu(cid, f"⏳ Đang đọc chi tiết Cụm [{ten_c}]...", None, msg_id)
+            van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(m_b, y_b, cluster=ten_c)
+            gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, msg_id)
+
+        elif lenh == "SET_AI":
+            AI_UU_TIEN = parts[1]
+            hien_luong_4_cong_no_va_cai_dat(cid, msg_id)
+        elif lenh == "REFRESH_ALL":
+            xoa_sach_cache()
+            hien_luong_1_ds_tai_khoan(cid, msg_id)
+        elif lenh == "CAL_OPEN":
+            TRANG_THAI_LICH[cid] = {"start": None}
+            hien_bang_lich(cid, msg_id, parts[1])
+        elif lenh == "CAL_NAV":
+            hien_bang_lich(cid, msg_id, parts[1], int(parts[2]), int(parts[3]))
+        elif lenh == "CAL_RESET":
+            TRANG_THAI_LICH[cid] = {"start": None}
+            hien_bang_lich(cid, msg_id, parts[1], int(parts[2]), int(parts[3]))
+        elif lenh == "CAL_SINGLE":
+            KY_TUY_CHINH = (parts[2], parts[2], f"Ngày {datetime.strptime(parts[2], '%Y-%m-%d').strftime('%d/%m/%Y')}")
+            TRANG_THAI_LICH[cid] = {"start": None}
+            xu_ly_ket_qua_chon_lich(cid, msg_id, parts[1])
+        elif lenh == "CAL_DAY":
+            st = TRANG_THAI_LICH.setdefault(cid, {})
+            if not st.get("start"):
+                st["start"] = parts[2]
+                dt = datetime.strptime(parts[2], "%Y-%m-%d")
+                hien_bang_lich(cid, msg_id, parts[1], dt.year, dt.month)
+            else:
+                dt1, dt2 = sorted([datetime.strptime(st["start"], "%Y-%m-%d"), datetime.strptime(parts[2], "%Y-%m-%d")])
+                KY_TUY_CHINH = (
+                    dt1.strftime("%Y-%m-%d"),
+                    dt2.strftime("%Y-%m-%d"),
+                    f"{dt1.strftime('%d/%m/%Y')} - {dt2.strftime('%d/%m/%Y')}",
+                )
+                st["start"] = None
+                xu_ly_ket_qua_chon_lich(cid, msg_id, parts[1])
+
+        elif lenh in ["HOME", "MENU_ACCOUNTS"]:
+            hien_luong_1_ds_tai_khoan(cid, msg_id)
+        elif lenh == "MENU_REPORT":
+            hien_luong_2_bao_cao_tong(cid, msg_id)
+        elif lenh == "MENU_AUDIT":
+            hien_luong_3_ra_soat_ngan_sach(cid, msg_id)
+        elif lenh == "AUDIT":
+            che_do_a = parts[1]
+            ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
+            gui_hoac_sua_menu(cid, f"⏳ Đang rà soát đa luồng [{ten_ky_a}]...", None, msg_id)
+            if che_do_a == "custom" and KY_TUY_CHINH:
+                bc, nut = rà_soat_chi_tieu_bm("custom", KY_TUY_CHINH[0], KY_TUY_CHINH[1], ten_ky_a)
+            else:
+                bc, nut = rà_soat_chi_tieu_bm(che_do_a, nhan_hien_thi=ten_ky_a)
+            gui_hoac_sua_menu(cid, bc, nut, msg_id)
+
+        elif lenh == "AUDIT_TK":
+            van_ban_nhom, nut_nhom = tao_bang_chi_tiet_nhom_audit(parts[1])
+            gui_hoac_sua_menu(cid, van_ban_nhom, nut_nhom, msg_id)
+
+        elif lenh == "AI_AUDIT":
+            tk_idx = parts[1]
+            chon_ai = parts[2] if len(parts) > 2 else None
+            if tk_idx not in BO_NHO_AUDIT:
+                hien_luong_3_ra_soat_ngan_sach(cid, msg_id)
+                return
+            info_a = BO_NHO_AUDIT[tk_idx]
+            van_ban_nhom, nut_nhom = tao_bang_chi_tiet_nhom_audit(tk_idx)
+            gui_hoac_sua_menu(cid, van_ban_nhom + "\n\n⏳ AI đang bóc tách số liệu từng Nhóm...", None, msg_id)
+            du_lieu_3_tang = tao_du_lieu_3_tang_cho_ai(info_a["data"])
+            nhan_xet = gemini_danh_gia_chuyen_sau(f"{info_a['ten_tk']} ({info_a['nhan_hien_thi']})", du_lieu_3_tang, chon_ai=chon_ai)
+            gui_hoac_sua_menu(cid, van_ban_nhom + "\n\n" + nhan_xet, nut_nhom, msg_id)
+
+        elif lenh == "AI_ALL_AUDIT":
+            che_do_a = parts[1]
+            ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
+            gui_hoac_sua_menu(cid, f"⏳ AI đang tổng hợp & bắt bệnh toàn bộ BM ({ten_ky_a})...", None, msg_id)
+            ds_text_ai = []
+            for tk_idx, info_a in BO_NHO_AUDIT.items():
+                ds_text_ai.append(f"=== TK: {info_a['ten_tk']} ===\n" + tao_du_lieu_3_tang_cho_ai(info_a["data"]))
+            nhan_xet_all = gemini_danh_gia_chuyen_sau(f"Toàn bộ BM ({ten_ky_a})", "\n\n".join(ds_text_ai))
+            nut_back = [
+                [
+                    {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|gemini"},
+                    {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|chatgpt"},
+                ],
+                [{"text": f"⬅️ Quay lại Bảng Rà Soát ({ten_ky_a})", "callback_data": f"AUDIT|{che_do_a}"}],
+            ]
+            gui_hoac_sua_menu(cid, nhan_xet_all, nut_back, msg_id)
+
+        elif lenh == "AI_ALL_AUDIT_MODEL":
+            che_do_a, chon_ai = parts[1], parts[2]
+            ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
+            gui_hoac_sua_menu(cid, f"⏳ Đang chuyển sang {chon_ai.upper()} phân tích toàn BM ({ten_ky_a})...", None, msg_id)
+            ds_text_ai = [f"=== TK: {info_a['ten_tk']} ===\n" + tao_du_lieu_3_tang_cho_ai(info_a["data"]) for info_a in BO_NHO_AUDIT.values()]
+            nhan_xet_all = gemini_danh_gia_chuyen_sau(f"Toàn bộ BM ({ten_ky_a})", "\n\n".join(ds_text_ai), chon_ai=chon_ai)
+            nut_back = [
+                [
+                    {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|gemini"},
+                    {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|chatgpt"},
+                ],
+                [{"text": f"⬅️ Quay lại Bảng Rà Soát ({ten_ky_a})", "callback_data": f"AUDIT|{che_do_a}"}],
+            ]
+            gui_hoac_sua_menu(cid, nhan_xet_all, nut_back, msg_id)
+
+        elif lenh == "AI_TK":
+            tk_idx = parts[1]
+            chon_ai = parts[2] if len(parts) > 2 else None
+            if tk_idx not in BO_NHO_TK:
+                hien_man_hinh_tai_khoan(cid, tk_idx, "today", msg_id)
+                return
+            tk_cache = BO_NHO_TK[tk_idx]
+            ten_ky_tk = lay_nhan_ky_du_lieu(tk_cache["tg"])
+            gui_hoac_sua_menu(cid, f"⏳ AI đang bắt bệnh thực chiến cho {tk_cache['ten_tk']} ({ten_ky_tk})...", None, msg_id)
+            du_lieu_3_tang = tao_du_lieu_3_tang_cho_ai(tk_cache["data"])
+            nhan_xet = gemini_danh_gia_chuyen_sau(f"{tk_cache['ten_tk']} ({ten_ky_tk})", du_lieu_3_tang, chon_ai=chon_ai)
+            nut_back = [
+                [
+                    {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_TK|{tk_idx}|gemini"},
+                    {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_TK|{tk_idx}|chatgpt"},
+                ],
+                [{"text": "⬅️ Quay lại Tài khoản", "callback_data": f"TK|{tk_idx}|{tk_cache['tg']}"}],
+            ]
+            gui_hoac_sua_menu(cid, nhan_xet, nut_back, msg_id)
+
+        elif lenh == "SYNC_SHEET":
+            che_do_s = parts[1]
+            s_d, u_d = xac_dinh_khoang_ngay_tu_preset(che_do_s)
+            gui_hoac_sua_menu(cid, f"⏳ Đang đồng bộ đa luồng ({s_d} ➔ {u_d}) vào Google Sheet...", None, msg_id)
+            _, msg_sh = dong_bo_khoang_ngay_len_sheet(s_d, u_d)
+            nut_sh = [
+                [{"text": "💰 Xem Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"}],
+                [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
+            ]
+            gui_hoac_sua_menu(cid, msg_sh, nut_sh, msg_id)
+
+        elif lenh == "QuickReport":
+            ky_bc = parts[1]
+            gui_hoac_sua_menu(cid, "⏳ Đang quét đa luồng Báo Cáo Tổng & đồng bộ Google Sheet...", None, msg_id)
+            chay_bao_cao_tu_dong(ky_bc, la_tu_dong_dinh_ky=False, msg_id=msg_id)
+
+        elif lenh == "TK":
+            hien_man_hinh_tai_khoan(cid, parts[1], parts[2], msg_id)
+
+        elif lenh == "CUM":
+            tk_idx, cum_idx = parts[1], parts[2]
+            if tk_idx not in BO_NHO_TK:
+                hien_man_hinh_tai_khoan(cid, tk_idx, "today", msg_id)
+                return
+            tk_cache = BO_NHO_TK[tk_idx]
+            c_group = tk_cache["data"]["cum_list"][int(cum_idx)]
+            gui_hoac_sua_menu(
+                cid,
+                tao_bang_so_sanh_text(f"CỤM [{c_group['ten_cum']}] ({tk_cache['ten_tk']})", c_group["ds_camps"], c_group["chi_tieu"]),
+                [[{"text": "⬅️ Về Tài khoản", "callback_data": f"TK|{tk_idx}|{tk_cache['tg']}"}]],
+                msg_id,
+            )
+
+
+
+def xu_ly_cac_update(updates, offset, ham_xu_ly=None):
+    """Xử lý từng update riêng: một update lỗi không bỏ cả batch.
+
+    Offset chỉ xác nhận sau khi update đã xử lý xong, hoặc đã báo lỗi
+    cho người dùng (tránh kẹt vô hạn ở một update độc)."""
+    ham = ham_xu_ly or xu_ly_mot_update
+    for update in updates or []:
+        uid = update.get("update_id")
+        try:
+            ham(update)
+        except Exception as e:
+            log(f"Lỗi xử lý update_id={uid}: {_che_secret(e)}")
+            gui_canh_bao_telegram(f"⚠️ Bot gặp lỗi khi xử lý lệnh: {_che_secret(e)}")
+        finally:
+            if isinstance(uid, int):
+                offset = max(offset, uid + 1)
+    return offset
+
+
+def chay_vong_lap_truc_chien_247(offset_ban_dau=0):
     offset = offset_ban_dau
     thoi_diem_bat_dau = time.time()
-    print("🟢 Bot đang trực chiến 24/7 (Chuẩn Cụm T & H)...")
+    heartbeat_cuoi = 0.0
+    loi_lien_tiep = 0
+    log("🟢 Bot đang trực chiến 24/7 (Chuẩn Cụm T & H)...")
 
     while time.time() - thoi_diem_bat_dau < THOI_GIAN_DUY_TRI_PHIEN:
+        if time.time() - heartbeat_cuoi >= 300:
+            heartbeat_cuoi = time.time()
+            log(f"Heartbeat: bot còn sống, offset={offset}, đã chạy {int(time.time() - thoi_diem_bat_dau)}s.")
         try:
             kiem_tra_den_gio_bao_cao_tu_dong()
-            res = HTTP.get(
-                f"https://api.telegram.org/bot{TELE_TOKEN}/getUpdates?offset={offset}&timeout=20",
-                timeout=25,
-            ).json()
-
-            for update in res.get("result", []):
-                offset = update["update_id"] + 1
-
-                if "message" in update and "text" in update["message"]:
-                    msg_obj = update["message"]
-                    cid = msg_obj["chat"]["id"]
-                    if str(cid) != str(CHAT_ID):
-                        continue
-
-                    user_msg_id = msg_obj["message_id"]
-                    text_raw = msg_obj["text"].strip()
-                    text_in = text_raw.lower()
-
-                    xoa_tin_nhan_an_toan(cid, user_msg_id)
-                    active_mid = DASHBOARD_MSG_ID.get(str(cid))
-
-                    if text_in in ["/start", "/menu", "menu"]:
-                        gui_ban_phim_co_dinh(cid)
-
-                    # 1. KIỂM TRA LỆNH XEM SỐ DƯ TỪNG CỤM (VD: /sodu, sodu, sodu H, sodu T)
-                    lenh_sodu = phan_tich_lenh_kiem_tra_so_du(text_raw)
-                    if lenh_sodu:
-                        gui_hoac_sua_menu(cid, "⏳ Đang đọc bảng Thống Kê Ngân Sách từng Cụm từ Google Sheet...", None, active_mid)
-                        van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(
-                            lenh_sodu["month"], lenh_sodu["year"], lenh_sodu["cluster"]
-                        )
-                        gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, DASHBOARD_MSG_ID.get(str(cid)))
-                        continue
-
-                    # 2. KIỂM TRA LỆNH NẠP TIỀN CHO CỤM (VD: nap H 2tr, nap T 3tr)
-                    lenh_nap = phan_tich_lenh_nap_tien(text_raw)
-                    if lenh_nap:
-                        nut_back_nap = [
-                            [{"text": "💰 Xem Số Dư Tất Cả Các Cụm", "callback_data": "CHECK_BALANCE"}],
-                            [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
-                        ]
-                        if "error" in lenh_nap:
-                            gui_hoac_sua_menu(cid, lenh_nap["error"], nut_back_nap, active_mid)
-                        else:
-                            gui_hoac_sua_menu(
-                                cid,
-                                f"⏳ Đang nạp {lenh_nap['amount']:,}đ vào Cụm [{lenh_nap['cluster']}] và cộng sang Tab Tổng...",
-                                None,
-                                active_mid,
-                            )
-                            _, msg_kq_nap = day_lenh_nap_tien_len_sheet(lenh_nap)
-                            gui_hoac_sua_menu(cid, msg_kq_nap, nut_back_nap, DASHBOARD_MSG_ID.get(str(cid)))
-                        continue
-
-                    # 3. KIỂM TRA NGÀY TÙY CHỈNH
-                    kq_ngay = phan_tich_ngay_tuy_chinh(text_raw)
-                    if kq_ngay:
-                        KY_TUY_CHINH = kq_ngay
-                        hien_menu_chon_luong_cho_ngay_tuy_chinh(cid, active_mid)
-                        continue
-
-                    # 4. CÁC LUỒNG MENU CHÍNH
-                    if text_in in ["/start", "/menu", "menu", "💳 danh sách tài khoản"]:
-                        hien_luong_1_ds_tai_khoan(cid, active_mid)
-                    elif text_in in ["/baocao", "📊 báo cáo tổng (4 tk)"]:
-                        hien_luong_2_bao_cao_tong(cid, active_mid)
-                    elif text_in in ["/rasoat", "💰 rà soát ngân sách"]:
-                        hien_luong_3_ra_soat_ngan_sach(cid, active_mid)
-                    elif text_in in ["/congno", "🏦 công nợ & cài đặt"]:
-                        hien_luong_4_cong_no_va_cai_dat(cid, active_mid)
-                    elif text_in in ["/sheet"]:
-                        s_d, u_d = xac_dinh_khoang_ngay_tu_preset("this_month")
-                        gui_hoac_sua_menu(cid, f"⏳ Đang đồng bộ đa luồng ({s_d} ➔ {u_d}) vào Google Sheet...", None, active_mid)
-                        _, msg_sh = dong_bo_khoang_ngay_len_sheet(s_d, u_d)
-                        nut_sh = [
-                            [{"text": "💰 Xem Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"}],
-                            [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
-                        ]
-                        gui_hoac_sua_menu(cid, msg_sh, nut_sh, DASHBOARD_MSG_ID.get(str(cid)))
-                    elif text_in in ["/lich"]:
-                        TRANG_THAI_LICH[cid] = {"start": None}
-                        hien_bang_lich(cid, active_mid, target="CUSTOM_HUB")
-                    else:
-                        gui_ban_phim_co_dinh(cid)
-                        hien_luong_1_ds_tai_khoan(cid, active_mid)
-
-                elif "callback_query" in update:
-                    cb = update["callback_query"]
-                    cid = cb["message"]["chat"]["id"]
-                    if str(cid) != str(CHAT_ID):
-                        continue
-
-                    msg_id = cb["message"]["message_id"]
-                    DASHBOARD_MSG_ID[str(cid)] = msg_id
-                    parts = cb["data"].strip().split("|")
-                    lenh = parts[0]
-
-                    try:
-                        HTTP.post(
-                            f"https://api.telegram.org/bot{TELE_TOKEN}/answerCallbackQuery",
-                            json={"callback_query_id": cb["id"]},
-                            timeout=3,
-                        )
-                    except Exception:
-                        pass
-
-                    if lenh == "CAL_IGNORE":
-                        continue
-                    elif lenh == "CHECK_BALANCE":
-                        now_vn = lay_gio_viet_nam()
-                        m_b = int(parts[1]) if len(parts) > 1 else now_vn.month
-                        y_b = int(parts[2]) if len(parts) > 2 else now_vn.year
-                        gui_hoac_sua_menu(cid, f"⏳ Đang đọc Số dư Ngân sách các Cụm (Tháng {m_b:02d}/{y_b})...", None, msg_id)
-                        van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(m_b, y_b)
-                        gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, msg_id)
-
-                    elif lenh == "SODU_CUM":
-                        ten_c, m_b, y_b = parts[1], int(parts[2]), int(parts[3])
-                        gui_hoac_sua_menu(cid, f"⏳ Đang đọc chi tiết Cụm [{ten_c}]...", None, msg_id)
-                        van_ban_sd, nut_sd = xem_so_du_cac_cum_tren_sheet(m_b, y_b, cluster=ten_c)
-                        gui_hoac_sua_menu(cid, van_ban_sd, nut_sd, msg_id)
-
-                    elif lenh == "SET_AI":
-                        AI_UU_TIEN = parts[1]
-                        hien_luong_4_cong_no_va_cai_dat(cid, msg_id)
-                    elif lenh == "REFRESH_ALL":
-                        xoa_sach_cache()
-                        hien_luong_1_ds_tai_khoan(cid, msg_id)
-                    elif lenh == "CAL_OPEN":
-                        TRANG_THAI_LICH[cid] = {"start": None}
-                        hien_bang_lich(cid, msg_id, parts[1])
-                    elif lenh == "CAL_NAV":
-                        hien_bang_lich(cid, msg_id, parts[1], int(parts[2]), int(parts[3]))
-                    elif lenh == "CAL_RESET":
-                        TRANG_THAI_LICH[cid] = {"start": None}
-                        hien_bang_lich(cid, msg_id, parts[1], int(parts[2]), int(parts[3]))
-                    elif lenh == "CAL_SINGLE":
-                        KY_TUY_CHINH = (parts[2], parts[2], f"Ngày {datetime.strptime(parts[2], '%Y-%m-%d').strftime('%d/%m/%Y')}")
-                        TRANG_THAI_LICH[cid] = {"start": None}
-                        xu_ly_ket_qua_chon_lich(cid, msg_id, parts[1])
-                    elif lenh == "CAL_DAY":
-                        st = TRANG_THAI_LICH.setdefault(cid, {})
-                        if not st.get("start"):
-                            st["start"] = parts[2]
-                            dt = datetime.strptime(parts[2], "%Y-%m-%d")
-                            hien_bang_lich(cid, msg_id, parts[1], dt.year, dt.month)
-                        else:
-                            dt1, dt2 = sorted([datetime.strptime(st["start"], "%Y-%m-%d"), datetime.strptime(parts[2], "%Y-%m-%d")])
-                            KY_TUY_CHINH = (
-                                dt1.strftime("%Y-%m-%d"),
-                                dt2.strftime("%Y-%m-%d"),
-                                f"{dt1.strftime('%d/%m/%Y')} - {dt2.strftime('%d/%m/%Y')}",
-                            )
-                            st["start"] = None
-                            xu_ly_ket_qua_chon_lich(cid, msg_id, parts[1])
-
-                    elif lenh in ["HOME", "MENU_ACCOUNTS"]:
-                        hien_luong_1_ds_tai_khoan(cid, msg_id)
-                    elif lenh == "MENU_REPORT":
-                        hien_luong_2_bao_cao_tong(cid, msg_id)
-                    elif lenh == "MENU_AUDIT":
-                        hien_luong_3_ra_soat_ngan_sach(cid, msg_id)
-                    elif lenh == "AUDIT":
-                        che_do_a = parts[1]
-                        ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
-                        gui_hoac_sua_menu(cid, f"⏳ Đang rà soát đa luồng [{ten_ky_a}]...", None, msg_id)
-                        if che_do_a == "custom" and KY_TUY_CHINH:
-                            bc, nut = rà_soat_chi_tieu_bm("custom", KY_TUY_CHINH[0], KY_TUY_CHINH[1], ten_ky_a)
-                        else:
-                            bc, nut = rà_soat_chi_tieu_bm(che_do_a, nhan_hien_thi=ten_ky_a)
-                        gui_hoac_sua_menu(cid, bc, nut, msg_id)
-
-                    elif lenh == "AUDIT_TK":
-                        van_ban_nhom, nut_nhom = tao_bang_chi_tiet_nhom_audit(parts[1])
-                        gui_hoac_sua_menu(cid, van_ban_nhom, nut_nhom, msg_id)
-
-                    elif lenh == "AI_AUDIT":
-                        tk_idx = parts[1]
-                        chon_ai = parts[2] if len(parts) > 2 else None
-                        if tk_idx not in BO_NHO_AUDIT:
-                            hien_luong_3_ra_soat_ngan_sach(cid, msg_id)
-                            continue
-                        info_a = BO_NHO_AUDIT[tk_idx]
-                        van_ban_nhom, nut_nhom = tao_bang_chi_tiet_nhom_audit(tk_idx)
-                        gui_hoac_sua_menu(cid, van_ban_nhom + "\n\n⏳ AI đang bóc tách số liệu từng Nhóm...", None, msg_id)
-                        du_lieu_3_tang = tao_du_lieu_3_tang_cho_ai(info_a["data"])
-                        nhan_xet = gemini_danh_gia_chuyen_sau(f"{info_a['ten_tk']} ({info_a['nhan_hien_thi']})", du_lieu_3_tang, chon_ai=chon_ai)
-                        gui_hoac_sua_menu(cid, van_ban_nhom + "\n\n" + nhan_xet, nut_nhom, msg_id)
-
-                    elif lenh == "AI_ALL_AUDIT":
-                        che_do_a = parts[1]
-                        ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
-                        gui_hoac_sua_menu(cid, f"⏳ AI đang tổng hợp & bắt bệnh toàn bộ BM ({ten_ky_a})...", None, msg_id)
-                        ds_text_ai = []
-                        for tk_idx, info_a in BO_NHO_AUDIT.items():
-                            ds_text_ai.append(f"=== TK: {info_a['ten_tk']} ===\n" + tao_du_lieu_3_tang_cho_ai(info_a["data"]))
-                        nhan_xet_all = gemini_danh_gia_chuyen_sau(f"Toàn bộ BM ({ten_ky_a})", "\n\n".join(ds_text_ai))
-                        nut_back = [
-                            [
-                                {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|gemini"},
-                                {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|chatgpt"},
-                            ],
-                            [{"text": f"⬅️ Quay lại Bảng Rà Soát ({ten_ky_a})", "callback_data": f"AUDIT|{che_do_a}"}],
-                        ]
-                        gui_hoac_sua_menu(cid, nhan_xet_all, nut_back, msg_id)
-
-                    elif lenh == "AI_ALL_AUDIT_MODEL":
-                        che_do_a, chon_ai = parts[1], parts[2]
-                        ten_ky_a = lay_nhan_ky_du_lieu(che_do_a)
-                        gui_hoac_sua_menu(cid, f"⏳ Đang chuyển sang {chon_ai.upper()} phân tích toàn BM ({ten_ky_a})...", None, msg_id)
-                        ds_text_ai = [f"=== TK: {info_a['ten_tk']} ===\n" + tao_du_lieu_3_tang_cho_ai(info_a["data"]) for info_a in BO_NHO_AUDIT.values()]
-                        nhan_xet_all = gemini_danh_gia_chuyen_sau(f"Toàn bộ BM ({ten_ky_a})", "\n\n".join(ds_text_ai), chon_ai=chon_ai)
-                        nut_back = [
-                            [
-                                {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|gemini"},
-                                {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_ALL_AUDIT_MODEL|{che_do_a}|chatgpt"},
-                            ],
-                            [{"text": f"⬅️ Quay lại Bảng Rà Soát ({ten_ky_a})", "callback_data": f"AUDIT|{che_do_a}"}],
-                        ]
-                        gui_hoac_sua_menu(cid, nhan_xet_all, nut_back, msg_id)
-
-                    elif lenh == "AI_TK":
-                        tk_idx = parts[1]
-                        chon_ai = parts[2] if len(parts) > 2 else None
-                        if tk_idx not in BO_NHO_TK:
-                            hien_man_hinh_tai_khoan(cid, tk_idx, "today", msg_id)
-                            continue
-                        tk_cache = BO_NHO_TK[tk_idx]
-                        ten_ky_tk = lay_nhan_ky_du_lieu(tk_cache["tg"])
-                        gui_hoac_sua_menu(cid, f"⏳ AI đang bắt bệnh thực chiến cho {tk_cache['ten_tk']} ({ten_ky_tk})...", None, msg_id)
-                        du_lieu_3_tang = tao_du_lieu_3_tang_cho_ai(tk_cache["data"])
-                        nhan_xet = gemini_danh_gia_chuyen_sau(f"{tk_cache['ten_tk']} ({ten_ky_tk})", du_lieu_3_tang, chon_ai=chon_ai)
-                        nut_back = [
-                            [
-                                {"text": "✨ Đổi sang Gemini", "callback_data": f"AI_TK|{tk_idx}|gemini"},
-                                {"text": "🤖 Đổi sang ChatGPT", "callback_data": f"AI_TK|{tk_idx}|chatgpt"},
-                            ],
-                            [{"text": "⬅️ Quay lại Tài khoản", "callback_data": f"TK|{tk_idx}|{tk_cache['tg']}"}],
-                        ]
-                        gui_hoac_sua_menu(cid, nhan_xet, nut_back, msg_id)
-
-                    elif lenh == "SYNC_SHEET":
-                        che_do_s = parts[1]
-                        s_d, u_d = xac_dinh_khoang_ngay_tu_preset(che_do_s)
-                        gui_hoac_sua_menu(cid, f"⏳ Đang đồng bộ đa luồng ({s_d} ➔ {u_d}) vào Google Sheet...", None, msg_id)
-                        _, msg_sh = dong_bo_khoang_ngay_len_sheet(s_d, u_d)
-                        nut_sh = [
-                            [{"text": "💰 Xem Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"}],
-                            [{"text": "💰 Về Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
-                        ]
-                        gui_hoac_sua_menu(cid, msg_sh, nut_sh, msg_id)
-
-                    elif lenh == "QuickReport":
-                        ky_bc = parts[1]
-                        gui_hoac_sua_menu(cid, "⏳ Đang quét đa luồng Báo Cáo Tổng & đồng bộ Google Sheet...", None, msg_id)
-                        chay_bao_cao_tu_dong(ky_bc, la_tu_dong_dinh_ky=False, msg_id=msg_id)
-
-                    elif lenh == "TK":
-                        hien_man_hinh_tai_khoan(cid, parts[1], parts[2], msg_id)
-
-                    elif lenh == "CUM":
-                        tk_idx, cum_idx = parts[1], parts[2]
-                        if tk_idx not in BO_NHO_TK:
-                            hien_man_hinh_tai_khoan(cid, tk_idx, "today", msg_id)
-                            continue
-                        tk_cache = BO_NHO_TK[tk_idx]
-                        c_group = tk_cache["data"]["cum_list"][int(cum_idx)]
-                        gui_hoac_sua_menu(
-                            cid,
-                            tao_bang_so_sanh_text(f"CỤM [{c_group['ten_cum']}] ({tk_cache['ten_tk']})", c_group["ds_camps"], c_group["chi_tieu"]),
-                            [[{"text": "⬅️ Về Tài khoản", "callback_data": f"TK|{tk_idx}|{tk_cache['tg']}"}]],
-                            msg_id,
-                        )
-
         except Exception as e:
-            print("⚠️ Lỗi:", e)
-            time.sleep(2)
+            log(f"Lỗi kiểm tra giờ báo cáo: {_che_secret(e)}")
+        try:
+            r = HTTP.get(
+                f"https://api.telegram.org/bot{TELE_TOKEN}/getUpdates",
+                params={"offset": offset, "timeout": 20},
+                timeout=25,
+            )
+            try:
+                res = r.json()
+            except ValueError:
+                res = {}
+            if not res.get("ok"):
+                code = res.get("error_code") or r.status_code
+                retry_after = ((res.get("parameters") or {}).get("retry_after")
+                               or r.headers.get("Retry-After"))
+                cho = _thoi_gian_cho_backoff(loi_lien_tiep, retry_after)
+                log(f"getUpdates lỗi mã {code}: {res.get('description', '')} — chờ {cho:.0f}s rồi thử lại.")
+                loi_lien_tiep += 1
+                time.sleep(cho)
+                continue
+            loi_lien_tiep = 0
+            offset = xu_ly_cac_update(res.get("result", []), offset)
+        except requests.RequestException as e:
+            cho = _thoi_gian_cho_backoff(loi_lien_tiep)
+            log(f"Lỗi mạng getUpdates: {_che_secret(e)} — chờ {cho:.0f}s rồi thử lại.")
+            loi_lien_tiep += 1
+            time.sleep(cho)
+        except Exception as e:
+            cho = _thoi_gian_cho_backoff(loi_lien_tiep)
+            log(f"Lỗi vòng lặp: {_che_secret(e)} — chờ {cho:.0f}s rồi thử lại.")
+            loi_lien_tiep += 1
+            time.sleep(cho)
+    log("Hết phiên duy trì, bot dừng để phiên kế tiếp thay thế.")
+
+
+def khoi_dong():
+    """Khởi tạo không nuốt lệnh chờ; lỗi cấu hình/token báo rõ, vẫn vào polling."""
+    thieu = [ten for ten, val in (("FB_ACCESS_TOKEN", FB_TOKEN),
+                                  ("TELEGRAM_BOT_TOKEN", TELE_TOKEN),
+                                  ("TELEGRAM_CHAT_ID", CHAT_ID)) if not val]
+    if thieu:
+        log(f"Thiếu biến môi trường bắt buộc: {', '.join(thieu)}")
+        if TELE_TOKEN and CHAT_ID:
+            gui_canh_bao_telegram(f"⚠️ Bot thiếu cấu hình: {', '.join(thieu)}. Kiểm tra GitHub Secrets.")
+    if not TELE_TOKEN:
+        log("Không có TELEGRAM_BOT_TOKEN, không thể polling Telegram.")
+        return False
+    try:
+        cai_dat_menu_lenh_telegram()
+    except Exception as e:
+        log(f"Không cài được menu Telegram (bỏ qua): {_che_secret(e)}")
+    kiem_tra_han_fb_token()
+    if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+        try:
+            gui_ban_phim_co_dinh(CHAT_ID)
+            hien_luong_1_ds_tai_khoan(CHAT_ID)
+        except Exception as e:
+            log(f"Lỗi khởi tạo màn hình tài khoản: {_che_secret(e)}")
+            gui_canh_bao_telegram(f"⚠️ Bot khởi động nhưng chưa đọc được dữ liệu Facebook: {_che_secret(e)}\nBot vẫn đang chờ lệnh, hãy kiểm tra FB_ACCESS_TOKEN.")
+    return True
 
 
 if __name__ == "__main__":
-    cai_dat_menu_lenh_telegram()
-    res_check = HTTP.get(f"https://api.telegram.org/bot{TELE_TOKEN}/getUpdates?timeout=2").json()
-    updates = res_check.get("result", [])
-    next_offset = updates[-1]["update_id"] + 1 if updates else 0
-
-    if os.environ.get("EVENT_NAME") == "workflow_dispatch":
-        gui_ban_phim_co_dinh(CHAT_ID)
-        hien_luong_1_ds_tai_khoan(CHAT_ID)
-
-    chay_vong_lap_truc_chien_247(next_offset)
+    if khoi_dong():
+        chay_vong_lap_truc_chien_247(0)
