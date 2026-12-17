@@ -17,6 +17,12 @@ GIO_BAO_CAO_SANG = 8
 GIO_BAO_CAO_TOI = 20
 THOI_GIAN_DUY_TRI_PHIEN = 54 * 60
 THOI_GIAN_CACHE_GIAY = 90
+# Chuẩn báo cáo (chốt 17/12/2026): ngày Việt Nam, KPI giá/mess xét trên chi SAU VAT.
+MAU_TOI_THIEU_CHI_SAU_VAT = 200000   # đủ mẫu kết luận KPI nếu chi sau VAT >= mức này...
+MAU_TOI_THIEU_MESS = 5               # ...hoặc mess >= mức này
+NGUONG_CANH_BAO_SO_DU_NGAY = 3       # cảnh báo khi số dư còn chạy <= 3 ngày
+SO_NGAY_DU_PHONG_NAP = 7             # tính tiền cần nạp để chạy thêm 7 ngày
+DINH_NGHIA_MESS = "Mess = cuộc trò chuyện bắt đầu (messaging_conversation_started_7d)"
 
 FB_TOKEN = (os.environ.get("FB_ACCESS_TOKEN") or "").strip()
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
@@ -240,17 +246,111 @@ def lay_nhan_ky_du_lieu(tg):
         return KY_TUY_CHINH[2]
     return NHAN_THOI_GIAN.get(tg, tg)
 
+def chi_sau_vat(spend):
+    """Chi phí thực trả = chi QC + VAT. KPI giá/mess xét trên số này."""
+    return float(spend or 0) * (1 + THUE_VAT_FB / 100.0)
+
+
+def gia_mess(spend, mess, sau_vat=True):
+    if not mess:
+        return 0
+    return (chi_sau_vat(spend) if sau_vat else float(spend or 0)) / mess
+
+
+def du_mau_ket_luan(spend, mess):
+    return chi_sau_vat(spend) >= MAU_TOI_THIEU_CHI_SAU_VAT or (mess or 0) >= MAU_TOI_THIEU_MESS
+
+
+def tien_vuot_kpi(spend, mess):
+    """Tiền chi vượt KPI (sau VAT). 0 mess + đủ mẫu = toàn bộ chi là vượt."""
+    return max(0.0, chi_sau_vat(spend) - KPI_MESS * (mess or 0))
+
+
+def icon_kpi(spend, mess):
+    if not du_mau_ket_luan(spend, mess):
+        return "⚪"  # chưa đủ mẫu, không kết luận
+    if mess and gia_mess(spend, mess) <= KPI_MESS:
+        return "🟢"
+    return "🔴" if not mess else "🟡"
+
+
+def tien_vnd(x):
+    return f"{float(x or 0):,.0f}đ"
+
+
+def bien_dong_pct(moi, cu):
+    if not cu:
+        return None
+    return (float(moi) - float(cu)) / float(cu) * 100.0
+
+
+def dinh_dang_bien_dong(moi, cu):
+    pct = bien_dong_pct(moi, cu)
+    if pct is None:
+        return "— (kỳ trước 0)"
+    return f"{pct:+.1f}%"
+
+
+def nhan_ky_ngay(since_ymd, until_ymd):
+    def _f(d):
+        try:
+            return datetime.strptime(d, "%Y-%m-%d").strftime("%d/%m/%Y")
+        except Exception:
+            return d
+    if since_ymd == until_ymd:
+        return f"{_f(since_ymd)} (giờ VN)"
+    return f"{_f(since_ymd)} ➔ {_f(until_ymd)} (giờ VN)"
+
+
+def khoang_ky_truoc(since_ymd, until_ymd):
+    """Kỳ liền trước cùng độ dài + khoảng 7 ngày liền trước kỳ (cho TB7/ngày)."""
+    d1 = datetime.strptime(since_ymd, "%Y-%m-%d").date()
+    d2 = datetime.strptime(until_ymd, "%Y-%m-%d").date()
+    so_ngay = (d2 - d1).days + 1
+    truoc_until = d1 - timedelta(days=1)
+    truoc_since = truoc_until - timedelta(days=so_ngay - 1)
+    tb7_until = d1 - timedelta(days=1)
+    tb7_since = tb7_until - timedelta(days=6)
+    return ((truoc_since.isoformat(), truoc_until.isoformat()),
+            (tb7_since.isoformat(), tb7_until.isoformat()), so_ngay)
+
+
+def tinh_so_ngay_con_lai(con_lai, chi_tb_ngay):
+    """Trả (số ngày còn chạy được | None, ngày dự kiến hết | None, tiền cần nạp cho 7 ngày)."""
+    con_lai = float(con_lai or 0)
+    chi_tb_ngay = float(chi_tb_ngay or 0)
+    if chi_tb_ngay <= 0:
+        return None, None, 0
+    so_ngay = con_lai / chi_tb_ngay
+    ngay_het = (lay_gio_viet_nam().date() + timedelta(days=max(int(so_ngay), 0))).strftime("%d/%m/%Y")
+    can_nap = max(0.0, chi_tb_ngay * SO_NGAY_DU_PHONG_NAP - con_lai)
+    return so_ngay, ngay_het, can_nap
+
+
+def dong_so_du_runway(con_lai, chi_tb_ngay):
+    so_ngay, ngay_het, can_nap = tinh_so_ngay_con_lai(con_lai, chi_tb_ngay)
+    if so_ngay is None:
+        return ""
+    canh = " ⚠️ SẮP HẾT TIỀN" if so_ngay <= NGUONG_CANH_BAO_SO_DU_NGAY else ""
+    txt = f"còn chạy ~{so_ngay:.1f} ngày (hết khoảng {ngay_het}){canh}"
+    if can_nap > 0:
+        txt += f" | nạp thêm ~{tien_vnd(can_nap)} để chạy {SO_NGAY_DU_PHONG_NAP} ngày"
+    return txt
+
+
 
 def tach_ten_cum(ten_camp):
-    s = ten_camp.strip()
+    """Cụm = tiền tố trước dấu phân cách, hoặc mã ngắn (<=3 ký tự) đầu tên.
+    Tên không theo quy ước -> 'Chưa phân loại', không đoán bừa."""
+    s = (ten_camp or "").strip()
     s = re.sub(r"^\d+[\.\)\-\s]+", "", s).strip()
     parts = re.split(r"[\-\|\:\/–—]", s)
-    if len(parts) > 1 and len(parts[0].strip()) >= 1:
-        prefix = parts[0].strip().upper()
-    else:
-        words = s.split()
-        prefix = words[0].upper() if words else "KHAC"
-    return prefix[:15]
+    if len(parts) > 1 and 1 <= len(parts[0].strip()) <= 15:
+        return parts[0].strip().upper()
+    words = s.split()
+    if len(words) > 1 and re.fullmatch(r"[A-Za-z0-9]{1,3}", words[0]):
+        return words[0].upper()
+    return "Chưa phân loại"
 
 
 def gom_cum_chien_dich(ds_camps_list):
@@ -259,17 +359,10 @@ def gom_cum_chien_dich(ds_camps_list):
         ten_cum = tach_ten_cum(c_info["ten"])
         if ten_cum not in cum_dict:
             cum_dict[ten_cum] = {
-                "ten_cum": ten_cum,
-                "so_camp": 0,
-                "chi_tieu": 0,
-                "tin_nhan": 0,
-                "binh_luan": 0,
-                "clicks": 0,
-                "impressions": 0,
-                "reach": 0,
-                "video_3s": 0,
-                "thruplay": 0,
-                "ds_camps": [],
+                "ten_cum": ten_cum, "so_camp": 0, "chi_tieu": 0.0,
+                "tin_nhan": 0, "binh_luan": 0, "clicks": 0, "impressions": 0,
+                "reach": 0,  # không cộng reach nhiều ad/camp (trùng người)
+                "video_3s": 0, "thruplay": 0, "ds_camps": [],
             }
         g = cum_dict[ten_cum]
         g["so_camp"] += 1
@@ -278,11 +371,9 @@ def gom_cum_chien_dich(ds_camps_list):
         g["binh_luan"] += c_info["binh_luan"]
         g["clicks"] += c_info["clicks"]
         g["impressions"] += c_info["impressions"]
-        g["reach"] += c_info["reach"]
         g["video_3s"] += c_info.get("video_3s", 0)
         g["thruplay"] += c_info.get("thruplay", 0)
         g["ds_camps"].append(c_info)
-
     ds_cum_sorted = sorted(cum_dict.values(), key=lambda x: x["chi_tieu"], reverse=True)
     for idx, item in enumerate(ds_cum_sorted):
         item["cum_idx"] = str(idx)
@@ -498,6 +589,23 @@ def phan_tich_lenh_kiem_tra_so_du(text_raw):
     return {"action": "check_balance", "month": month, "year": year, "cluster": cluster}
 
 
+def lay_du_lieu_so_du_sheet(month=None, year=None, cluster=""):
+    """Đọc số dư cụm từ Sheet. Trả dict response hoặc None nếu lỗi/chưa cấu hình."""
+    if not SHEET_WEBHOOK_URL:
+        return None
+    now_vn = lay_gio_viet_nam()
+    if not month or not year:
+        month, year = now_vn.month, now_vn.year
+    try:
+        r = HTTP.post(SHEET_WEBHOOK_URL,
+                      json={"action": "check_balance", "month": month, "year": year, "cluster": cluster},
+                      timeout=30, allow_redirects=True).json()
+        return r if r.get("status") == "success" else None
+    except Exception as e:
+        log(f"Không đọc được số dư Sheet: {_che_secret(e)}")
+        return None
+
+
 def xem_so_du_cac_cum_tren_sheet(month=None, year=None, cluster=""):
     if not SHEET_WEBHOOK_URL:
         return "⚠️ Chưa có SHEET_WEBHOOK_URL trong GitHub Secrets.", []
@@ -539,10 +647,18 @@ def xem_so_du_cac_cum_tren_sheet(month=None, year=None, cluster=""):
                 mess = int(c.get("tongMess", 0))
                 ls_nap = c.get("lichSuNap", [])
 
+                # Chi TB/ngày ước từ tổng chi tháng tới nay (tháng hiện tại) hoặc cả tháng.
+                if month == now_vn.month and year == now_vn.year:
+                    so_ngay_da_qua = max(now_vn.day, 1)
+                else:
+                    so_ngay_da_qua = calendar.monthrange(year, month)[1]
+                chi_tb_ngay = chi / so_ngay_da_qua if chi > 0 else 0
+                runway = dong_so_du_runway(con_lai, chi_tb_ngay)
+                so_ngay_con, _, _ = tinh_so_ngay_con_lai(con_lai, chi_tb_ngay)
                 if con_lai < 0:
                     icon_st = "🔴"
                     canh_bao = " (ÂM NGÂN SÁCH!)"
-                elif con_lai <= 500000 and chi > 0:
+                elif (so_ngay_con is not None and so_ngay_con <= NGUONG_CANH_BAO_SO_DU_NGAY) or (con_lai <= 500000 and chi > 0):
                     icon_st = "🟡"
                     canh_bao = " (Sắp hết tiền!)"
                 else:
@@ -554,6 +670,7 @@ def xem_so_du_cac_cum_tren_sheet(month=None, year=None, cluster=""):
                     f"   • Tổng nạp: {nap:,} ₫\n"
                     f"   • Đã chạy: {chay:,} ₫ + Thuế: {thue:,} ₫ ➔ Tổng chi: {chi:,} ₫\n"
                     f"   • 💰 Còn lại: {con_lai:,} ₫{canh_bao}"
+                    + (f"\n   • ⏳ {runway}" if runway else "")
                 )
                 if cluster and ls_nap:
                     lines.append(f"   • 📅 Lịch sử nạp: {', '.join(ls_nap)}")
@@ -747,24 +864,31 @@ def _quet_ngay_mot_tk(tk_id, since_ymd, until_ymd):
     return _fb_get_all(url_ins, params=params, timeout=20)
 
 
+
 def dong_bo_khoang_ngay_len_sheet(since_ymd, until_ymd):
+    """Đồng bộ Sheet theo ngày VN. Gửi cả dòng 0 chi để ghi đè số cũ trong kỳ,
+    kèm tổng kỳ vọng + sync_id để Apps Script đối soát. Chỉ tài khoản VND vào tổng VND."""
     global BO_NHO_BM
     if not SHEET_WEBHOOK_URL:
         return False, "⚠️ Chưa có SHEET_WEBHOOK_URL trong GitHub Secrets."
-
     if not BO_NHO_BM:
         BO_NHO_BM = quet_danh_sach_tai_khoan()
 
-    tong_theo_ngay = {}
+    tk_vnd = [t for t in BO_NHO_BM.values() if t.get("currency", "VND") == "VND"]
+    tk_ngoai_te = [t for t in BO_NHO_BM.values() if t.get("currency", "VND") != "VND"]
+
+    # Danh sách ngày trong kỳ (để gửi cả ngày 0 chi)
+    d1 = datetime.strptime(since_ymd, "%Y-%m-%d").date()
+    d2 = datetime.strptime(until_ymd, "%Y-%m-%d").date()
+    ds_ngay = [(d1 + timedelta(days=i)).isoformat() for i in range((d2 - d1).days + 1)]
+
+    tong_theo_ngay = {ngay: {"spend": 0.0, "mess": 0, "cmt": 0} for ngay in ds_ngay}
     cum_theo_ngay = {}
+    ds_cum_da_thay = set()
 
     with ThreadPoolExecutor(max_workers=6) as executor:
-        futures = {
-            executor.submit(_quet_ngay_mot_tk, tk_info["id"], since_ymd, until_ymd): tk_info
-            for tk_info in BO_NHO_BM.values()
-        }
-        loi_tk = []
-        ket_qua_quet = []
+        futures = {executor.submit(_quet_ngay_mot_tk, t["id"], since_ymd, until_ymd): t for t in tk_vnd}
+        loi_tk, ket_qua_quet = [], []
         for fut in as_completed(futures):
             try:
                 ket_qua_quet.append(fut.result())
@@ -775,81 +899,76 @@ def dong_bo_khoang_ngay_len_sheet(since_ymd, until_ymd):
             return False, "⚠️ Không đồng bộ Sheet vì lỗi Facebook API ở tài khoản:\n• " + "\n• ".join(loi_tk) + "\nSố liệu chưa được ghi để tránh Sheet sai (0đ giả)."
         for rows in ket_qua_quet:
             for row in rows:
-                spend = int(float(row.get("spend", 0)))
-                if spend <= 0:
-                    continue
+                spend = float(row.get("spend", 0) or 0)
                 ngay = row.get("date_start")
-                c_name = row.get("campaign_name", "Khác")
-                ten_cum = tach_ten_cum(c_name)
-                mess, cmt, _, _, _ = trich_xuat_ket_qua(row.get("actions", []))
-
                 if ngay not in tong_theo_ngay:
-                    tong_theo_ngay[ngay] = {"spend": 0, "mess": 0, "cmt": 0}
+                    continue
+                ten_cum = tach_ten_cum(row.get("campaign_name", ""))
+                ds_cum_da_thay.add(ten_cum)
+                mess, cmt, _, _, _ = trich_xuat_ket_qua(row.get("actions", []))
                 tong_theo_ngay[ngay]["spend"] += spend
                 tong_theo_ngay[ngay]["mess"] += mess
                 tong_theo_ngay[ngay]["cmt"] += cmt
+                key = (ten_cum, ngay)
+                cum_theo_ngay.setdefault(key, {"spend": 0.0, "mess": 0, "cmt": 0})
+                cum_theo_ngay[key]["spend"] += spend
+                cum_theo_ngay[key]["mess"] += mess
+                cum_theo_ngay[key]["cmt"] += cmt
 
-                key_cum = (ten_cum, ngay)
-                if key_cum not in cum_theo_ngay:
-                    cum_theo_ngay[key_cum] = {"spend": 0, "mess": 0, "cmt": 0}
-                cum_theo_ngay[key_cum]["spend"] += spend
-                cum_theo_ngay[key_cum]["mess"] += mess
-                cum_theo_ngay[key_cum]["cmt"] += cmt
+    def _item(tab, ngay, val):
+        thue = val["spend"] * THUE_VAT_FB / 100.0
+        return {"tab_name": tab, "ngay": ngay,
+                "spend": round(val["spend"]), "tax": round(thue),
+                "total": round(val["spend"] + thue),
+                "mess": val["mess"], "cmt": val["cmt"]}
 
-    ds_items = []
-    for ngay, val in sorted(tong_theo_ngay.items()):
-        thue = int(val["spend"] * (THUE_VAT_FB / 100.0))
-        ds_items.append({
-            "tab_name": "Tổng",
-            "ngay": ngay,
-            "spend": val["spend"],
-            "tax": thue,
-            "total": val["spend"] + thue,
-            "mess": val["mess"],
-            "cmt": val["cmt"],
-        })
+    ds_items = [_item("Tổng", ngay, tong_theo_ngay[ngay]) for ngay in ds_ngay]
+    for ten_cum in sorted(ds_cum_da_thay):
+        for ngay in ds_ngay:
+            ds_items.append(_item(ten_cum, ngay, cum_theo_ngay.get((ten_cum, ngay), {"spend": 0.0, "mess": 0, "cmt": 0})))
 
-    for (ten_cum, ngay), val in sorted(cum_theo_ngay.items()):
-        thue = int(val["spend"] * (THUE_VAT_FB / 100.0))
-        ds_items.append({
-            "tab_name": ten_cum,
-            "ngay": ngay,
-            "spend": val["spend"],
-            "tax": thue,
-            "total": val["spend"] + thue,
-            "mess": val["mess"],
-            "cmt": val["cmt"],
-        })
-
-    if not ds_items:
-        return True, f"ℹ️ Không có phát sinh chi tiêu nào trong kỳ ({since_ymd} ➔ {until_ymd})."
-
+    tong_ky_vong = {
+        "spend": round(sum(v["spend"] for v in tong_theo_ngay.values())),
+        "mess": sum(v["mess"] for v in tong_theo_ngay.values()),
+        "cmt": sum(v["cmt"] for v in tong_theo_ngay.values()),
+    }
+    tong_ky_vong["tax"] = round(tong_ky_vong["spend"] * THUE_VAT_FB / 100.0)
+    tong_ky_vong["total"] = tong_ky_vong["spend"] + tong_ky_vong["tax"]
+    sync_id = f"sync-{since_ymd}-{until_ymd}-{int(time.time())}"
+    payload = {
+        "items": ds_items,
+        "action": "sync_report",
+        "sync_id": sync_id,
+        "request_id": sync_id,
+        "period": {"since": since_ymd, "until": until_ymd, "timezone": "Asia/Ho_Chi_Minh"},
+        "expected_totals": tong_ky_vong,
+        "overwrite_zero": True,
+        "unclassified_campaigns": sorted(ds_cum_da_thay & {"Chưa phân loại"}),
+    }
+    canh_bao_nt = ""
+    if tk_ngoai_te:
+        canh_bao_nt = "\n⚠️ Tài khoản ngoại tệ không cộng vào tổng VND: " + ", ".join(
+            f"{t['ten']} ({t.get('currency')})" for t in tk_ngoai_te)
     try:
-        r = HTTP.post(
-            SHEET_WEBHOOK_URL,
-            json={"items": ds_items},
-            timeout=45,
-            allow_redirects=True,
-        )
-        so_ngay = len(tong_theo_ngay)
-        ds_cum = sorted(list({k[0] for k in cum_theo_ngay.keys()}))
+        r = HTTP.post(SHEET_WEBHOOK_URL, json=payload, timeout=45, allow_redirects=True)
         try:
             js = r.json()
-            if js.get("status") == "success":
-                return True, (
-                    f"✅ Đã cập nhật thành công lên Google Sheet!\n"
-                    f"• Kỳ dữ liệu: {since_ymd} ➔ {until_ymd} ({so_ngay} ngày có chi tiêu)\n"
-                    f"• Các Tab đã điền: Tổng, {', '.join(ds_cum)}"
-                )
-            return False, f"⚠️ Lỗi từ Google Sheet: {js.get('message', 'Không rõ')}"
         except Exception:
-            if r.status_code == 200:
-                return True, (
-                    f"✅ Đã đồng bộ thành công lên Google Sheet!\n"
-                    f"• Kỳ dữ liệu: {since_ymd} ➔ {until_ymd} ({so_ngay} ngày)\n"
-                    f"• Các Tab: Tổng, {', '.join(ds_cum)}"
-                )
-            return False, f"⚠️ HTTP Status: {r.status_code}"
+            js = {}
+        if js.get("status") == "success" or (not js and r.status_code == 200):
+            doi_soat = js.get("reconciliation") or js.get("doi_soat")
+            if isinstance(doi_soat, dict) and doi_soat.get("matched") is True:
+                dong_ds = "• Đối soát: Sheet xác nhận khớp tổng kỳ vọng ✅"
+            elif isinstance(doi_soat, dict) and doi_soat.get("matched") is False:
+                dong_ds = f"• Đối soát: Sheet báo LỆCH {doi_soat.get('diff', '')} ⚠️"
+            else:
+                dong_ds = "• Đối soát: đã gửi, chưa có xác nhận đối soát từ Sheet (Apps Script chưa trả reconciliation)."
+            return True, (
+                f"✅ Đã gửi đồng bộ Google Sheet (kỳ {nhan_ky_ngay(since_ymd, until_ymd)}, gồm cả ngày 0 chi để ghi đè số cũ).\n"
+                f"• Tổng kỳ vọng: QC {tong_ky_vong['spend']:,}đ + VAT {tong_ky_vong['tax']:,}đ = {tong_ky_vong['total']:,}đ | {tong_ky_vong['mess']} mess\n"
+                f"{dong_ds}{canh_bao_nt}"
+            )
+        return False, f"⚠️ Lỗi từ Google Sheet: {js.get('message', 'HTTP ' + str(r.status_code))}{canh_bao_nt}"
     except Exception as e:
         log(f"Lỗi đồng bộ Sheet: {_che_secret(e)}")
         return False, "⚠️ Lỗi kết nối Google Sheet khi đồng bộ."
@@ -985,14 +1104,14 @@ def trich_xuat_ket_qua(actions_list, video_thruplay_list=None):
     return mess, cmt, lead, video_3s, thruplay
 
 
+
 def quet_danh_sach_tai_khoan():
     url = "https://graph.facebook.com/v21.0/me/adaccounts"
     params = {
-        "fields": "id,name,account_status,disable_reason,amount_spent,balance,spend_cap,ad_trust_dsl,currency",
+        "fields": "id,name,account_status,disable_reason,amount_spent,balance,spend_cap,ad_trust_dsl,currency,timezone_name",
         "limit": 200,
     }
     ds_acc = _fb_get_all(url, params=params, timeout=20)
-
     ds_tk = {}
     icon_map = {1: "🟢", 2: "🔴", 3: "🟡", 7: "🟠", 9: "⏳"}
     status_text_map = {1: "Hoạt động", 2: "Vô hiệu hóa", 3: "Nợ cước / Lỗi thẻ", 7: "Đang duyệt", 9: "Ân hạn nợ"}
@@ -1008,19 +1127,43 @@ def quet_danh_sach_tai_khoan():
             "icon": icon_map.get(st_code, "⚪"),
             "status_code": st_code,
             "status_text": status_text_map.get(st_code, f"Mã {st_code}"),
-            "balance": int(float(acc.get("balance", 0))) // he_so,
-            "amount_spent": int(float(acc.get("amount_spent", 0))) // he_so,
-            "threshold": int(float(acc.get("ad_trust_dsl", 0))),
+            "disable_reason": acc.get("disable_reason", 0),
+            "balance": float(acc.get("balance", 0) or 0) / he_so,
+            "amount_spent": float(acc.get("amount_spent", 0) or 0) / he_so,
+            "spend_cap": float(acc.get("spend_cap", 0) or 0) / he_so,
+            "threshold": int(float(acc.get("ad_trust_dsl", 0) or 0)),
             "currency": currency,
+            "timezone_name": acc.get("timezone_name", ""),
         }
     return ds_tk
 
 
-def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=None, dung_cache=True):
+def canh_bao_tai_khoan(tk_info):
+    """Danh sách bất thường cấp tài khoản (trạng thái, disable_reason, spend_cap)."""
+    out = []
+    if tk_info.get("status_code", 1) != 1:
+        out.append(f"{tk_info['ten']}: trạng thái {tk_info.get('status_text')} (disable_reason={tk_info.get('disable_reason', 0)})")
+    cap = tk_info.get("spend_cap", 0) or 0
+    spent = tk_info.get("amount_spent", 0) or 0
+    if cap > 0 and spent >= cap:
+        out.append(f"{tk_info['ten']}: đã chạm spend cap ({tien_vnd(spent)}/{tien_vnd(cap)})")
+    elif cap > 0 and spent >= 0.9 * cap:
+        out.append(f"{tk_info['ten']}: gần chạm spend cap ({spent / cap * 100:.0f}%: {tien_vnd(spent)}/{tien_vnd(cap)})")
+    if tk_info.get("currency", "VND") != "VND":
+        out.append(f"{tk_info['ten']}: tiền tệ {tk_info.get('currency')} — không cộng vào tổng VND")
+    return out
+
+
+
+def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=None, dung_cache=True, currency="VND"):
+    """Quét insights theo time_range ngày Việt Nam tường minh (không date_preset).
+    Spend giữ thập phân; reach/frequency chỉ giữ cấp ad, không cộng trùng lên cấp gom."""
     if khoang_tg == "custom" and KY_TUY_CHINH and not (since_date and until_date):
         since_date, until_date = KY_TUY_CHINH[0], KY_TUY_CHINH[1]
+    if not (since_date and until_date):
+        since_date, until_date = xac_dinh_khoang_ngay_tu_preset(khoang_tg)
 
-    cache_key = (ma_tk, khoang_tg, since_date or "", until_date or "")
+    cache_key = (ma_tk, since_date, until_date)
     if dung_cache and cache_key in CACHE_INSIGHTS:
         ts, cached_val = CACHE_INSIGHTS[cache_key]
         if time.time() - ts <= THOI_GIAN_CACHE_GIAY:
@@ -1028,18 +1171,13 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
 
     url_camp = f"https://graph.facebook.com/v21.0/{ma_tk}/campaigns"
     url_ins = f"https://graph.facebook.com/v21.0/{ma_tk}/insights"
-
     params_camp = {"fields": "id,name,effective_status", "limit": 500}
     params_ins = {
         "level": "ad",
         "fields": "campaign_id,campaign_name,adset_id,adset_name,ad_id,ad_name,spend,reach,impressions,frequency,cpm,clicks,ctr,cpc,actions,video_thruplay_watched_actions",
         "limit": 500,
+        "time_range": json.dumps({"since": since_date, "until": until_date}),
     }
-    if since_date and until_date:
-        params_ins["time_range"] = json.dumps({"since": since_date, "until": until_date})
-    else:
-        params_ins["date_preset"] = khoang_tg if khoang_tg != "custom" else "today"
-
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_camp = ex.submit(_fb_get_all, url_camp, params_camp, 20)
         f_ins = ex.submit(_fb_get_all, url_ins, params_ins, 25)
@@ -1047,65 +1185,55 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
         ds_ins = f_ins.result()
 
     tong_so_camp = len(ds_camp_goc)
-    so_camp_active = sum(1 for c in ds_camp_goc if c.get("effective_status") == "ACTIVE")
+    ds_active = [c for c in ds_camp_goc if c.get("effective_status") == "ACTIVE"]
+    so_camp_active = len(ds_active)
     trang_thai_camp = {c["id"]: ("🟢 Đang bật" if c.get("effective_status") == "ACTIVE" else "⚪ Đã tắt") for c in ds_camp_goc}
 
     camps_raw = {}
-    tong_tien_tk, tong_mess_tk = 0, 0
-
+    tong_tien_tk, tong_mess_tk, tong_cmt_tk = 0.0, 0, 0
     for row in ds_ins:
-        spend = int(float(row.get("spend", 0)))
+        spend = float(row.get("spend", 0) or 0)
         if spend <= 0:
             continue
         c_id, c_name = row.get("campaign_id"), row.get("campaign_name", "Không tên")
         g_id, g_name = row.get("adset_id"), row.get("adset_name", "Không tên")
         a_id, a_name = row.get("ad_id"), row.get("ad_name", "Không tên")
         mess, cmt, _, video_3s, thruplay = trich_xuat_ket_qua(
-            row.get("actions", []), row.get("video_thruplay_watched_actions", [])
-        )
-        clicks = int(float(row.get("clicks", 0)))
-        impr = int(float(row.get("impressions", 0)))
-        reach = int(float(row.get("reach", 0)))
-
-        tong_tien_tk += spend
-        tong_mess_tk += mess
+            row.get("actions", []), row.get("video_thruplay_watched_actions", []))
+        clicks = int(float(row.get("clicks", 0) or 0))
+        impr = int(float(row.get("impressions", 0) or 0))
+        reach = int(float(row.get("reach", 0) or 0))
+        tong_tien_tk += spend; tong_mess_tk += mess; tong_cmt_tk += cmt
 
         if c_id not in camps_raw:
-            camps_raw[c_id] = {
-                "id": c_id,
-                "ten": c_name,
+            camps_raw[c_id] = {"id": c_id, "ten": c_name,
                 "trang_thai": trang_thai_camp.get(c_id, "🟢 Có tiêu tiền"),
-                "chi_tieu": 0, "tin_nhan": 0, "binh_luan": 0,
-                "clicks": 0, "impressions": 0, "reach": 0,
-                "video_3s": 0, "thruplay": 0, "groups_raw": {},
-            }
+                "chi_tieu": 0.0, "tin_nhan": 0, "binh_luan": 0, "clicks": 0,
+                "impressions": 0, "reach": 0, "video_3s": 0, "thruplay": 0, "groups_raw": {}}
         c = camps_raw[c_id]
         c["chi_tieu"] += spend; c["tin_nhan"] += mess; c["binh_luan"] += cmt
-        c["clicks"] += clicks; c["impressions"] += impr; c["reach"] += reach
+        c["clicks"] += clicks; c["impressions"] += impr
         c["video_3s"] += video_3s; c["thruplay"] += thruplay
 
         if g_id not in c["groups_raw"]:
-            c["groups_raw"][g_id] = {
-                "id": g_id, "ten": g_name, "chi_tieu": 0, "tin_nhan": 0,
+            c["groups_raw"][g_id] = {"id": g_id, "ten": g_name, "chi_tieu": 0.0, "tin_nhan": 0,
                 "binh_luan": 0, "clicks": 0, "impressions": 0, "reach": 0,
-                "video_3s": 0, "thruplay": 0, "ads_raw": {},
-            }
+                "video_3s": 0, "thruplay": 0, "ads_raw": {}}
         g = c["groups_raw"][g_id]
         g["chi_tieu"] += spend; g["tin_nhan"] += mess; g["binh_luan"] += cmt
-        g["clicks"] += clicks; g["impressions"] += impr; g["reach"] += reach
+        g["clicks"] += clicks; g["impressions"] += impr
         g["video_3s"] += video_3s; g["thruplay"] += thruplay
 
         hook_rate = round((video_3s / impr) * 100, 1) if impr > 0 and video_3s > 0 else 0
         hold_rate = round((thruplay / video_3s) * 100, 1) if video_3s > 0 and thruplay > 0 else 0
-
         g["ads_raw"][a_id] = {
             "id": a_id, "ten": a_name, "chi_tieu": spend, "tin_nhan": mess,
-            "gia_mess": int(spend / mess) if mess > 0 else 0, "binh_luan": cmt,
-            "clicks": clicks, "impressions": impr, "reach": reach,
+            "gia_mess": gia_mess(spend, mess), "gia_mess_qc": gia_mess(spend, mess, sau_vat=False),
+            "binh_luan": cmt, "clicks": clicks, "impressions": impr, "reach": reach,
             "video_3s": video_3s, "thruplay": thruplay,
             "hook_rate": hook_rate, "hold_rate": hold_rate,
-            "ctr": round(float(row.get("ctr", 0)), 2), "cpc": int(float(row.get("cpc", 0))),
-            "cpm": int(float(row.get("cpm", 0))), "frequency": round(float(row.get("frequency", 0)), 2),
+            "ctr": round(float(row.get("ctr", 0) or 0), 2), "cpc": float(row.get("cpc", 0) or 0),
+            "cpm": float(row.get("cpm", 0) or 0), "frequency": round(float(row.get("frequency", 0) or 0), 2),
             "cr_click_to_mess": round((mess / clicks) * 100, 1) if clicks > 0 else 0,
         }
 
@@ -1121,172 +1249,159 @@ def tai_du_lieu_5_tang(ma_tk, khoang_tg="today", since_date=None, until_date=Non
             g_info["ads_list"] = a_list
         c_info["groups_list"] = g_list
 
-    cum_list = gom_cum_chien_dich(camps_list)
-
+    ds_active_0_chi = [c.get("name", c.get("id")) for c in ds_active if c.get("id") not in camps_raw]
     ket_qua = {
         "tong_so_camp": tong_so_camp,
         "so_camp_active": so_camp_active,
         "so_camp_co_tieu_tien": len(camps_list),
+        "ds_camp_active_0_chi": ds_active_0_chi,
         "tong_tien_tk": tong_tien_tk,
         "tong_mess_tk": tong_mess_tk,
+        "tong_cmt_tk": tong_cmt_tk,
         "camps_list": camps_list,
-        "cum_list": cum_list,
+        "cum_list": gom_cum_chien_dich(camps_list),
+        "currency": currency,
+        "since_date": since_date, "until_date": until_date,
         "thoi_diem_cap_nhat": lay_gio_viet_nam().strftime("%H:%M - %d/%m/%Y"),
     }
     CACHE_INSIGHTS[cache_key] = (time.time(), ket_qua)
     return ket_qua
 
 
-def tinh_chi_so_phu(item):
-    tien = item["chi_tieu"]
-    mess = item["tin_nhan"]
-    impr = item.get("impressions", 0)
-    reach = item.get("reach", 0)
-    clicks = item.get("clicks", 0)
-    video_3s = item.get("video_3s", 0)
-    thruplay = item.get("thruplay", 0)
 
+def tinh_chi_so_phu(item):
+    """CTR/CPM/CR/Hook/Hold gom được; frequency chỉ có ở cấp ad (None ở cấp gom)."""
+    tien = item["chi_tieu"]; mess = item["tin_nhan"]
+    impr = item.get("impressions", 0); clicks = item.get("clicks", 0)
+    video_3s = item.get("video_3s", 0); thruplay = item.get("thruplay", 0)
     ctr = item.get("ctr") if "ctr" in item else (round((clicks / impr) * 100, 2) if impr > 0 else 0)
-    cpm = item.get("cpm") if "cpm" in item else (int((tien / impr) * 1000) if impr > 0 else 0)
-    freq = item.get("frequency") if "frequency" in item else (round(impr / reach, 2) if reach > 0 else 1.0)
+    cpm = item.get("cpm") if "cpm" in item else ((tien / impr) * 1000 if impr > 0 else 0)
+    freq = item.get("frequency")  # None nếu cấp gom — không suy từ reach cộng trùng
     cr_mess = item.get("cr_click_to_mess") if "cr_click_to_mess" in item else (round((mess / clicks) * 100, 1) if clicks > 0 else 0)
     hook_rate = item.get("hook_rate") if "hook_rate" in item else (round((video_3s / impr) * 100, 1) if impr > 0 and video_3s > 0 else 0)
     hold_rate = item.get("hold_rate") if "hold_rate" in item else (round((thruplay / video_3s) * 100, 1) if video_3s > 0 and thruplay > 0 else 0)
     return ctr, cpm, freq, cr_mess, hook_rate, hold_rate
 
 
+
 def tao_du_lieu_3_tang_cho_ai(du_lieu_tk):
+    """Số bot đã tính sẵn cho AI: chi QC, chi sau VAT, giá/mess sau VAT, tiền vượt KPI, đủ mẫu hay chưa.
+    Không đưa reach/frequency cấp gom (cộng trùng)."""
     lines = []
     for c_gr in du_lieu_tk.get("cum_list", []):
-        g_cum = int(c_gr["chi_tieu"] / c_gr["tin_nhan"]) if c_gr["tin_nhan"] > 0 else 0
+        spend, mess = c_gr["chi_tieu"], c_gr["tin_nhan"]
         ctr_c, cpm_c, _, cr_c, _, _ = tinh_chi_so_phu(c_gr)
         lines.append(
-            f"CỤM [{c_gr['ten_cum']}]: Chi {c_gr['chi_tieu']:,}đ | {c_gr['tin_nhan']} mess ({g_cum:,}đ/m) | {c_gr['binh_luan']} cmt | CPM:{int(cpm_c/1000)}k | CTR:{ctr_c}% | CR:{cr_c}%"
+            f"CỤM [{c_gr['ten_cum']}]: QC {tien_vnd(spend)} | sau VAT {tien_vnd(chi_sau_vat(spend))} | "
+            f"{mess} mess | giá/mess QC {tien_vnd(gia_mess(spend, mess, sau_vat=False))} | "
+            f"giá/mess sau VAT {tien_vnd(gia_mess(spend, mess))} | vượt KPI {tien_vnd(tien_vuot_kpi(spend, mess))} | "
+            f"{'đủ mẫu' if du_mau_ket_luan(spend, mess) else 'CHƯA đủ mẫu'} | {c_gr['binh_luan']} cmt | "
+            f"CPM:{int(cpm_c/1000)}k | CTR:{ctr_c}% | CR:{cr_c}%"
         )
         for camp in c_gr.get("ds_camps", []):
-            g_camp = int(camp["chi_tieu"] / camp["tin_nhan"]) if camp["tin_nhan"] > 0 else 0
-            ctr_cp, cpm_cp, freq_cp, cr_cp, hook_cp, hold_cp = tinh_chi_so_phu(camp)
+            sp, ms = camp["chi_tieu"], camp["tin_nhan"]
+            ctr_cp, cpm_cp, _, cr_cp, hook_cp, hold_cp = tinh_chi_so_phu(camp)
             vid_cp = f" | Hook3s:{hook_cp}% | Hold:{hold_cp}%" if hook_cp > 0 else ""
             lines.append(
-                f"  - Camp [{camp['ten']}] ({camp['trang_thai']}): {camp['chi_tieu']:,}đ -> {camp['tin_nhan']}m ({g_camp:,}đ/m) | CPM:{int(cpm_cp/1000)}k | CTR:{ctr_cp}% | CR:{cr_cp}% | Tần suất:{freq_cp}{vid_cp}"
+                f"  - Camp [{camp['ten']}] ({camp['trang_thai']}): sau VAT {tien_vnd(chi_sau_vat(sp))} -> {ms}m "
+                f"({tien_vnd(gia_mess(sp, ms))}/m sau VAT, vượt KPI {tien_vnd(tien_vuot_kpi(sp, ms))}, "
+                f"{'đủ mẫu' if du_mau_ket_luan(sp, ms) else 'CHƯA đủ mẫu'}) | CPM:{int(cpm_cp/1000)}k | CTR:{ctr_cp}% | CR:{cr_cp}%{vid_cp}"
             )
             for grp in camp.get("groups_list", []):
-                g_grp = int(grp["chi_tieu"] / grp["tin_nhan"]) if grp["tin_nhan"] > 0 else 0
+                sp2, ms2 = grp["chi_tieu"], grp["tin_nhan"]
                 ctr_g, cpm_g, _, cr_g, hook_g, hold_g = tinh_chi_so_phu(grp)
                 vid_g = f" | Hook3s:{hook_g}%-Hold:{hold_g}%" if hook_g > 0 else ""
                 lines.append(
-                    f"     + Nhóm [{grp['ten']}]: {grp['chi_tieu']:,}đ -> {grp['tin_nhan']}m ({g_grp:,}đ/m) [CPM:{int(cpm_g/1000)}k | CTR:{ctr_g}% | CR:{cr_g}%{vid_g}]"
+                    f"     + Nhóm [{grp['ten']}]: sau VAT {tien_vnd(chi_sau_vat(sp2))} -> {ms2}m "
+                    f"({tien_vnd(gia_mess(sp2, ms2))}/m sau VAT) [CPM:{int(cpm_g/1000)}k | CTR:{ctr_g}% | CR:{cr_g}%{vid_g}]"
                 )
     return "\n".join(lines)
+
 
 
 def rà_soat_chi_tieu_bm(che_do="this_month", since_date=None, until_date=None, nhan_hien_thi=""):
     global BO_NHO_BM, BO_NHO_AUDIT
     if not BO_NHO_BM:
         BO_NHO_BM = quet_danh_sach_tai_khoan()
-
+    if not (since_date and until_date):
+        since_date, until_date = xac_dinh_khoang_ngay_tu_preset(che_do)
     BO_NHO_AUDIT.clear()
-    tong_chi_bm, tong_mess_bm, tong_cmt_bm = 0, 0, 0
-    ds_ket_qua = []
-
     ket_qua_tk = {}
     with ThreadPoolExecutor(max_workers=6) as executor:
-        f_map = {
-            executor.submit(tai_du_lieu_5_tang, tk_info["id"], che_do, since_date, until_date): tk_idx
-            for tk_idx, tk_info in BO_NHO_BM.items()
-        }
+        f_map = {executor.submit(tai_du_lieu_5_tang, t["id"], che_do, since_date, until_date, True, t.get("currency", "VND")): idx
+                 for idx, t in BO_NHO_BM.items()}
         loi_tk = []
         for fut in as_completed(f_map):
-            tk_idx = f_map[fut]
+            idx = f_map[fut]
             try:
-                ket_qua_tk[tk_idx] = fut.result()
+                ket_qua_tk[idx] = fut.result()
             except Exception as e:
-                loi_tk.append(f"{BO_NHO_BM[tk_idx].get('ten', tk_idx)}: {_che_secret(e)}")
+                loi_tk.append(f"{BO_NHO_BM[idx].get('ten', idx)}: {_che_secret(e)}")
         if loi_tk:
             return ("⚠️ Không rà soát được vì lỗi Facebook API:\n• " + "\n• ".join(loi_tk),
                     [[{"text": "⬅️ Quay lại", "callback_data": "MENU_AUDIT"}]])
 
+    tong_chi_bm = tong_mess_bm = tong_cmt_bm = 0
+    ds_ket_qua, ds_ngoai_te, ds_bat_thuong = [], [], []
     for tk_idx, tk_info in BO_NHO_BM.items():
         du_lieu_tk = ket_qua_tk[tk_idx]
-        spend = du_lieu_tk["tong_tien_tk"]
-        mess = du_lieu_tk["tong_mess_tk"]
-        cmt = sum(c["binh_luan"] for c in du_lieu_tk["camps_list"])
-
-        tong_chi_bm += spend
-        tong_mess_bm += mess
-        tong_cmt_bm += cmt
-
+        spend, mess, cmt = du_lieu_tk["tong_tien_tk"], du_lieu_tk["tong_mess_tk"], du_lieu_tk.get("tong_cmt_tk", 0)
+        ds_bat_thuong.extend(canh_bao_tai_khoan(tk_info))
+        if du_lieu_tk.get("ds_camp_active_0_chi"):
+            ds_bat_thuong.append(f"{tk_info['ten']}: {len(du_lieu_tk['ds_camp_active_0_chi'])} campaign đang bật nhưng 0 chi tiêu trong kỳ")
+        if tk_info.get("currency", "VND") != "VND":
+            ds_ngoai_te.append((tk_info, spend, mess))
+            continue
+        tong_chi_bm += spend; tong_mess_bm += mess; tong_cmt_bm += cmt
         if spend > 0:
-            BO_NHO_AUDIT[tk_idx] = {
-                "ten_tk": tk_info["ten"],
-                "nhan_hien_thi": nhan_hien_thi,
-                "data": du_lieu_tk,
-            }
-
-        ds_ket_qua.append({
-            "tk_idx": tk_idx, "ten": tk_info["ten"], "icon": tk_info["icon"],
-            "spend": spend, "mess": mess, "cmt": cmt, "cum_list": du_lieu_tk["cum_list"],
-        })
-
+            BO_NHO_AUDIT[tk_idx] = {"ten_tk": tk_info["ten"], "nhan_hien_thi": nhan_hien_thi, "data": du_lieu_tk}
+        ds_ket_qua.append({"tk_idx": tk_idx, "ten": tk_info["ten"], "icon": tk_info["icon"],
+                           "spend": spend, "mess": mess, "cmt": cmt, "cum_list": du_lieu_tk["cum_list"]})
     ds_ket_qua.sort(key=lambda x: x["spend"], reverse=True)
-    tien_thue = int(tong_chi_bm * (THUE_VAT_FB / 100.0))
-    tong_sau_thue = tong_chi_bm + tien_thue
-    gia_tb_bm = int(tong_chi_bm / tong_mess_bm) if tong_mess_bm > 0 else 0
-
+    tien_thue = tong_chi_bm * THUE_VAT_FB / 100.0
     lines = [
         f"💰 RÀ SOÁT NGÂN SÁCH ({nhan_hien_thi})",
+        f"📅 Kỳ: {nhan_ky_ngay(since_date, until_date)} | Cập nhật: {lay_gio_viet_nam().strftime('%H:%M %d/%m/%Y')}",
         "━━━━━━━━━━━━━━━━━━━━",
-        f"🔥 Chi phí QC: {tong_chi_bm:,}đ",
-        f"🧾 Thuế VAT ({THUE_VAT_FB}%): +{tien_thue:,}đ",
-        f"💰 TỔNG CHI PHÍ (QC + Thuế): {tong_sau_thue:,}đ",
-        f"💬 Kết quả: {tong_mess_bm:,} mess (TB: {gia_tb_bm:,}đ/m) | {tong_cmt_bm:,} cmt",
+        f"🔥 Chi phí QC: {tien_vnd(tong_chi_bm)} | 🧾 VAT ({THUE_VAT_FB}%): +{tien_vnd(tien_thue)}",
+        f"💰 TỔNG SAU VAT: {tien_vnd(tong_chi_bm + tien_thue)}",
+        f"💬 {tong_mess_bm:,} mess | giá/mess QC {tien_vnd(gia_mess(tong_chi_bm, tong_mess_bm, sau_vat=False))} | sau VAT {tien_vnd(gia_mess(tong_chi_bm, tong_mess_bm))} (KPI sau VAT {KPI_MESS:,}đ) | {tong_cmt_bm:,} cmt",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
-
-    nut_xem_nhom = []
-    hang_nut_tk = []
+    nut_xem_nhom, hang_nut_tk = [], []
     for idx, item in enumerate(ds_ket_qua, 1):
         if item["spend"] > 0:
-            gia_m = int(item["spend"] / item["mess"]) if item["mess"] > 0 else 0
-            thue_tk = int(item["spend"] * (THUE_VAT_FB / 100.0))
-            tong_cp_tk = item["spend"] + thue_tk
             lines.append(
                 f"{idx}. {item['icon']} {item['ten']}\n"
-                f"   • QC: {item['spend']:,}đ + Thuế: {thue_tk:,}đ ➔ Tổng: {tong_cp_tk:,}đ\n"
-                f"   • KQ: {item['mess']} mess ({dinh_dang_tien_gon(gia_m)}/m) | {item['cmt']} cmt"
-            )
+                f"   • QC {tien_vnd(item['spend'])} ➔ sau VAT {tien_vnd(chi_sau_vat(item['spend']))}\n"
+                f"   • {item['mess']} mess | giá/mess sau VAT {tien_vnd(gia_mess(item['spend'], item['mess']))} | vượt KPI {tien_vnd(tien_vuot_kpi(item['spend'], item['mess']))} | {item['cmt']} cmt")
             for c_gr in item["cum_list"]:
-                g_cum = int(c_gr["chi_tieu"] / c_gr["tin_nhan"]) if c_gr["tin_nhan"] > 0 else 0
                 lines.append(
-                    f"   🔹 Cụm [{c_gr['ten_cum']}] ({c_gr['so_camp']}c): {dinh_dang_tien_gon(c_gr['chi_tieu'])} ➔ {c_gr['tin_nhan']}m ({dinh_dang_tien_gon(g_cum)})"
-                )
-
-            hang_nut_tk.append({
-                "text": f"📂 Nhóm & AI: {rut_gon_ten_tk(item['ten'])}",
-                "callback_data": f"AUDIT_TK|{item['tk_idx']}",
-            })
+                    f"   {icon_kpi(c_gr['chi_tieu'], c_gr['tin_nhan'])} Cụm [{c_gr['ten_cum']}] ({c_gr['so_camp']}c): "
+                    f"sau VAT {dinh_dang_tien_gon(chi_sau_vat(c_gr['chi_tieu']))} ➔ {c_gr['tin_nhan']}m ({dinh_dang_tien_gon(gia_mess(c_gr['chi_tieu'], c_gr['tin_nhan']))}/m sau VAT)")
+            hang_nut_tk.append({"text": f"📂 Nhóm & AI: {rut_gon_ten_tk(item['ten'])}", "callback_data": f"AUDIT_TK|{item['tk_idx']}"})
             if len(hang_nut_tk) == 2:
-                nut_xem_nhom.append(hang_nut_tk)
-                hang_nut_tk = []
+                nut_xem_nhom.append(hang_nut_tk); hang_nut_tk = []
         else:
             lines.append(f"{idx}. {item['icon']} {item['ten']}: 0đ")
-
     if hang_nut_tk:
         nut_xem_nhom.append(hang_nut_tk)
-
+    for tk_info, spend, mess in ds_ngoai_te:
+        lines.append(f"⚠️ {tk_info['ten']} ({tk_info.get('currency')}): chi {spend:,.2f} {tk_info.get('currency')} | {mess} mess — không cộng vào tổng VND")
+    if ds_bat_thuong:
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append("⚠️ BẤT THƯỜNG:")
+        lines.extend(f"• {x}" for x in ds_bat_thuong[:8])
     lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(f"ℹ️ {DINH_NGHIA_MESS}. ⚪ = chưa đủ mẫu kết luận KPI (chi sau VAT < {MAU_TOI_THIEU_CHI_SAU_VAT:,}đ và mess < {MAU_TOI_THIEU_MESS}).")
     if tong_chi_bm > 0:
-        nut_xem_nhom.append([
-            {"text": f"⚡ AI Bắt Bệnh Toàn BM ({nhan_hien_thi})", "callback_data": f"AI_ALL_AUDIT|{che_do}"},
-        ])
+        nut_xem_nhom.append([{"text": f"⚡ AI Bắt Bệnh Toàn BM ({nhan_hien_thi})", "callback_data": f"AI_ALL_AUDIT|{che_do}"}])
     nut_xem_nhom.append([
         {"text": f"📊 Đẩy Kỳ Này Lên Sheet ({nhan_hien_thi})", "callback_data": f"SYNC_SHEET|{che_do}"},
-        {"text": "💰 Số Dư Các Cụm (Sheet)", "callback_data": "CHECK_BALANCE"},
-    ])
+        {"text": "💰 Số Dư Các Cụm (Sheet)", "callback_data": "CHECK_BALANCE"}])
     nut_xem_nhom.append([
         {"text": "📅 Mở Bảng Lịch", "callback_data": "CAL_OPEN|AUDIT"},
-        {"text": "💰 Đổi mốc Rà soát", "callback_data": "MENU_AUDIT"},
-    ])
+        {"text": "💰 Đổi mốc Rà soát", "callback_data": "MENU_AUDIT"}])
     return "\n".join(lines), nut_xem_nhom
 
 
@@ -1308,12 +1423,12 @@ def tao_bang_chi_tiet_nhom_audit(tk_idx):
     for c_idx, camp in enumerate(du_lieu["camps_list"], 1):
         lines.append(f"📌 {c_idx}. {camp['ten']} ({dinh_dang_tien_gon(camp['chi_tieu'])} • {camp['tin_nhan']}m)")
         for g_idx, grp in enumerate(camp["groups_list"], 1):
-            gia_g = int(grp["chi_tieu"] / grp["tin_nhan"]) if grp["tin_nhan"] > 0 else 0
+            gia_g = gia_mess(grp["chi_tieu"], grp["tin_nhan"])
             ctr, cpm, freq, cr_mess, hook_r, hold_r = tinh_chi_so_phu(grp)
-            icon_dg = "🟢" if (grp["tin_nhan"] > 0 and gia_g <= KPI_MESS) else ("🔴" if grp["tin_nhan"] == 0 else "🟡")
+            icon_dg = icon_kpi(grp["chi_tieu"], grp["tin_nhan"])
             video_str = f" | 🎬H:{hook_r}%-Hold:{hold_r}%" if hook_r > 0 else ""
             lines.append(
-                f"   ↳ {icon_dg} {grp['ten']}: {grp['chi_tieu']:,}đ ➔ {grp['tin_nhan']}m ({dinh_dang_tien_gon(gia_g)})\n"
+                f"   ↳ {icon_dg} {grp['ten']}: sau VAT {tien_vnd(chi_sau_vat(grp['chi_tieu']))} ➔ {grp['tin_nhan']}m ({dinh_dang_tien_gon(gia_g)}/m sau VAT)\n"
                 f"      [CPM:{int(cpm/1000)}k | CTR:{ctr}% | CR:{cr_mess}%{video_str}]"
             )
 
@@ -1331,36 +1446,46 @@ def tao_bang_chi_tiet_nhom_audit(tk_idx):
     return "\n".join(lines), nut_bam
 
 
+
 def tao_bang_so_sanh_text(tieu_de, ds_items, tong_tien_cha):
-    ds_sap_xep = sorted(ds_items, key=lambda x: (x["tin_nhan"], x["chi_tieu"]), reverse=True)
-    lines = [f"📊 {tieu_de}", "━━━━━━━━━━━━━━━━━━━━"]
+    # Xếp theo tiền vượt KPI (sau VAT) giảm dần; chưa đủ mẫu xếp cuối, không kết luận lỗ.
+    def _khoa(x):
+        return (0 if du_mau_ket_luan(x["chi_tieu"], x["tin_nhan"]) else 1,
+                -tien_vuot_kpi(x["chi_tieu"], x["tin_nhan"]), -x["chi_tieu"])
+    ds_sap_xep = sorted(ds_items, key=_khoa)
+    lines = [f"📊 {tieu_de}", f"ℹ️ KPI {KPI_MESS:,}đ/mess sau VAT | ⚪ chưa đủ mẫu", "━━━━━━━━━━━━━━━━━━━━"]
     for idx, item in enumerate(ds_sap_xep, 1):
         tien, mess = item["chi_tieu"], item["tin_nhan"]
-        gia = int(tien / mess) if mess > 0 else 0
+        gia = gia_mess(tien, mess)
         ctr, cpm, freq, cr_mess, hook_r, hold_r = tinh_chi_so_phu(item)
-        icon_dg = "🔴" if mess == 0 else ("🟢" if gia <= KPI_MESS else "🟡")
-        kq_str = "0 mess (LỖ)" if mess == 0 else f"{mess} mess ({dinh_dang_tien_gon(gia)}/m)"
+        icon_dg = icon_kpi(tien, mess)
+        if not du_mau_ket_luan(tien, mess):
+            kq_str = f"{mess} mess (chưa đủ mẫu)"
+        elif mess == 0:
+            kq_str = f"0 mess (vượt KPI {tien_vnd(tien_vuot_kpi(tien, mess))})"
+        else:
+            kq_str = f"{mess} mess ({dinh_dang_tien_gon(gia)}/m sau VAT, vượt KPI {tien_vnd(tien_vuot_kpi(tien, mess))})"
         vid_short = f" | 🎬H:{hook_r}%-Hold:{hold_r}%" if hook_r > 0 else ""
         lines.append(
             f"{idx}. {icon_dg} {item['ten']}\n"
-            f"   💵 {tien:,}đ ➔ 💬 {kq_str}\n"
-            f"   📈 CTR:{ctr}% | CR:{cr_mess}% | CPM:{int(cpm/1000)}k{vid_short}"
-        )
+            f"   💵 QC {tien_vnd(tien)} ➔ sau VAT {tien_vnd(chi_sau_vat(tien))} ➔ 💬 {kq_str}\n"
+            f"   📈 CTR:{ctr}% | CR:{cr_mess}% | CPM:{int(cpm/1000)}k{vid_short}")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
 
 
+
 def tao_bang_gom_cum_text(ten_tk, cum_list, tong_tien_tk):
-    lines = [f"📦 TỔNG HỢP THEO CỤM ({ten_tk})", "━━━━━━━━━━━━━━━━━━━━"]
+    lines = [f"📦 TỔNG HỢP THEO CỤM ({ten_tk}) — giá/mess sau VAT, KPI {KPI_MESS:,}đ", "━━━━━━━━━━━━━━━━━━━━"]
     for c_group in cum_list:
-        ten_cum = c_group["ten_cum"]
         tien, mess = c_group["chi_tieu"], c_group["tin_nhan"]
-        gia_tb = int(tien / mess) if mess > 0 else 0
-        lines.append(f"🔷 CỤM [{ten_cum}] ({c_group['so_camp']} camp): {tien:,}đ ➔ {mess} mess ({dinh_dang_tien_gon(gia_tb)}/m)")
-        for sub in sorted(c_group["ds_camps"], key=lambda x: x["chi_tieu"], reverse=True):
-            sub_gia = int(sub["chi_tieu"] / sub["tin_nhan"]) if sub["tin_nhan"] > 0 else 0
-            icon_dg = "🟢" if (sub["tin_nhan"] > 0 and sub_gia <= KPI_MESS) else ("🔴" if sub["tin_nhan"] == 0 else "🟡")
-            lines.append(f"   {icon_dg} {sub['ten']}: {dinh_dang_tien_gon(sub['chi_tieu'])} ➔ {sub['tin_nhan']}m ({dinh_dang_tien_gon(sub_gia)})")
+        lines.append(
+            f"{icon_kpi(tien, mess)} CỤM [{c_group['ten_cum']}] ({c_group['so_camp']} camp): sau VAT {tien_vnd(chi_sau_vat(tien))} "
+            f"➔ {mess} mess ({dinh_dang_tien_gon(gia_mess(tien, mess))}/m, vượt KPI {tien_vnd(tien_vuot_kpi(tien, mess))})")
+        for sub in sorted(c_group["ds_camps"], key=lambda x: -tien_vuot_kpi(x["chi_tieu"], x["tin_nhan"])):
+            lines.append(
+                f"   {icon_kpi(sub['chi_tieu'], sub['tin_nhan'])} {sub['ten']}: sau VAT {dinh_dang_tien_gon(chi_sau_vat(sub['chi_tieu']))} "
+                f"➔ {sub['tin_nhan']}m ({dinh_dang_tien_gon(gia_mess(sub['chi_tieu'], sub['tin_nhan']))}/m)")
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     return "\n".join(lines)
 
@@ -1431,24 +1556,20 @@ def goi_openai_gpt(prompt_text):
     return None
 
 
+
 def gemini_danh_gia_chuyen_sau(tieu_de, du_lieu_text, chon_ai=None):
     prompt = (
-        f"Phân tích dữ liệu Ads thực chiến [{tieu_de}] (KPI chuẩn: <= {KPI_MESS:,}đ/mess):\n"
-        f"{du_lieu_text}\n\n"
-        f"QUY TẮC BẮT BUỘC:\n"
-        f"- CẤM văn vở mở bài/kết bài, CẤM dùng dấu sao (*) hoặc dấu thăng (#).\n"
-        f"- Đi thẳng vào gạch đầu dòng ngắn gọn, nêu đích danh Tên Cụm/Camp/Nhóm kèm con số cụ thể:\n\n"
-        f"🟢 1. ĐIỂM SÁNG HIỆU QUẢ (ĐẠT KPI <= {KPI_MESS:,}đ/m):\n"
-        f"• Chỉ rõ Cụm/Camp/Nhóm nào đang gánh team (nêu Tiền, số Mess, Giá/Mess, CTR, CR) ➔ Khuyến nghị giữ hoặc tăng bao nhiêu % vốn.\n\n"
-        f"🔴 2. BẮT BỆNH CỤM / CAMP ĐẮT HOẶC 0 MESS (CHỈ RÕ NGUYÊN NHÂN SỐ LIỆU):\n"
-        f"• Nêu tên Camp/Nhóm lỗ hoặc vượt KPI, chẩn đoán chính xác nguyên nhân dựa trên chỉ số:\n"
-        f"  + Nếu CTR < 1.2% hoặc Hook3s < 20%: Lỗi 3 giây đầu video / ảnh thumb không hút.\n"
-        f"  + Nếu CTR cao (> 2%) nhưng CR nhắn tin thấp (< 10%): Khách có bấm vào nhưng kịch bản câu chào tự động chưa chốt được inbox.\n"
-        f"  + Nếu CPM quá đắt (> 120k) hoặc Tần suất cao: Tệp hẹp hoặc bão hòa nội dung.\n\n"
-        f"⚡ 3. CHỐT LỆNH HÀNH ĐỘNG NGAY:\n"
-        f"• TẮT NGAY: [Liệt kê tên Camp/Nhóm cần tắt + số tiền tiết kiệm được].\n"
-        f"• TĂNG VỐN / NHÂN NHÓM: [Liệt kê tên Camp/Nhóm cần dồn ngân sách].\n"
-        f"• SỬA CONTENT / KỊCH BẢN CHAT: [Ghi 1 dòng ngắn gọn]."
+        f"Phân tích dữ liệu Ads [{tieu_de}]. Chuẩn: ngày Việt Nam, KPI <= {KPI_MESS:,}đ/mess SAU VAT. "
+        f"{DINH_NGHIA_MESS}.\n{du_lieu_text}\n\n"
+        "QUY TẮC BẮT BUỘC:\n"
+        "- Chỉ dùng đúng số bot đã cấp ở trên, KHÔNG tự tính lại, không bịa số. Thiếu dữ liệu thì nói thiếu.\n"
+        "- Nhóm ghi CHƯA đủ mẫu: chỉ nói chưa đủ mẫu, cấm kết luận lỗ/đạt KPI, cấm đề xuất tắt/tăng vốn.\n"
+        "- Không dùng reach/frequency cấp cụm/campaign (bot không cấp vì cộng trùng).\n"
+        "- CẤM văn vở, CẤM dấu sao (*) hoặc dấu thăng (#). Gạch đầu dòng ngắn, nêu tên + số cụ thể:\n\n"
+        f"🟢 1. ĐIỂM SÁNG (đạt KPI sau VAT, đủ mẫu): tên, tiền sau VAT, mess, giá/mess sau VAT, CTR, CR ➔ giữ/tăng vốn bao nhiêu %.\n"
+        "🔴 2. CẦN XỬ LÝ (xếp theo tiền vượt KPI bot đã tính): tên, tiền vượt KPI, chẩn đoán từ CTR/Hook/CR/CPM đã cấp "
+        "(CTR<1.2% hoặc Hook<20%: đầu video/thumb; CTR cao mà CR<10%: kịch bản chat; CPM>120k: tệp đắt).\n"
+        "⚡ 3. HÀNH ĐỘNG: TẮT/GIẢM (tên + tiền vượt KPI tiết kiệm được) | TĂNG VỐN (tên) | SỬA CONTENT/CHAT (1 dòng)."
     )
     if (chon_ai or AI_UU_TIEN) == "chatgpt":
         return goi_openai_gpt(prompt) or goi_gemini_api(prompt) or "⚠️ Không kết nối được AI."
@@ -1526,16 +1647,19 @@ def hien_luong_3_ra_soat_ngan_sach(cid, msg_id=None):
 def hien_luong_4_cong_no_va_cai_dat(cid, msg_id=None):
     global BO_NHO_BM
     BO_NHO_BM = quet_danh_sach_tai_khoan()
-    tong_no = sum(acc["balance"] for acc in BO_NHO_BM.values())
-    thue = int(tong_no * (THUE_VAT_FB / 100.0))
+    tong_no = sum(acc["balance"] for acc in BO_NHO_BM.values() if acc.get("currency", "VND") == "VND")
+    thue = tong_no * THUE_VAT_FB / 100.0
     lines = [
         "🏦 CÔNG NỢ, THẺ & ĐỒNG BỘ GOOGLE SHEET",
-        f"🔥 Dư nợ QC: {tong_no:,}đ + VAT ({THUE_VAT_FB}%): {thue:,}đ",
-        f"💰 TỔNG CẦN THANH TOÁN: {tong_no + thue:,}đ",
+        f"🔥 Dư nợ QC (VND): {tien_vnd(tong_no)} + VAT ({THUE_VAT_FB}%): {tien_vnd(thue)}",
+        f"💰 TỔNG CẦN THANH TOÁN (VND): {tien_vnd(tong_no + thue)}",
         "━━━━━━━━━━━━━━━━━━━━",
     ]
     for idx, acc in enumerate(BO_NHO_BM.values(), 1):
-        lines.append(f"{idx}. {acc['icon']} {acc['ten']}: Nợ {acc['balance']:,}đ | Tổng tiêu: {acc['amount_spent']:,}đ")
+        don_vi = "đ" if acc.get("currency", "VND") == "VND" else f" {acc.get('currency')}"
+        lines.append(f"{idx}. {acc['icon']} {acc['ten']}: Nợ {acc['balance']:,.0f}{don_vi} | Tổng tiêu: {acc['amount_spent']:,.0f}{don_vi} | {acc.get('status_text', '')}")
+        for cb in canh_bao_tai_khoan(acc):
+            lines.append(f"   ⚠️ {cb}")
 
     lines.append("━━━━━━━━━━━━━━━━━━━━")
     lines.append("💡 Nạp tiền Cụm: `nap H 2tr`, `nap T 3tr` | Kiểm tra tiền Cụm: `sodu`, `sodu H`, `sodu T`")
@@ -1571,16 +1695,23 @@ def hien_man_hinh_tai_khoan(cid, tk_idx, tg="today", msg_id=None, can_tai_lai=Tr
     if not BO_NHO_BM:
         BO_NHO_BM = quet_danh_sach_tai_khoan()
     tk_info = BO_NHO_BM[tk_idx]
-    du_lieu = tai_du_lieu_5_tang(tk_info["id"], tg) if (can_tai_lai or tk_idx not in BO_NHO_TK) else BO_NHO_TK[tk_idx]["data"]
+    du_lieu = tai_du_lieu_5_tang(tk_info["id"], tg, currency=tk_info.get("currency", "VND")) if (can_tai_lai or tk_idx not in BO_NHO_TK) else BO_NHO_TK[tk_idx]["data"]
     BO_NHO_TK[tk_idx] = {"tk_idx": tk_idx, "ten_tk": tk_info["ten"], "tg": tg, "data": du_lieu}
 
     tong_t = du_lieu["tong_tien_tk"]
-    thue = int(tong_t * (THUE_VAT_FB / 100.0))
+    thue = tong_t * THUE_VAT_FB / 100.0
+    canh_bao = canh_bao_tai_khoan(tk_info)
+    if du_lieu.get("ds_camp_active_0_chi"):
+        canh_bao.append(f"{len(du_lieu['ds_camp_active_0_chi'])} campaign đang bật nhưng 0 chi tiêu trong kỳ: "
+                        + ", ".join(du_lieu["ds_camp_active_0_chi"][:3]))
     tom_tat = (
         f"💳 {tk_info['ten']} ({lay_nhan_ky_du_lieu(tg)})\n"
-        f"🔥 Chi phí QC: {tong_t:,}đ | 🧾 Thuế ({THUE_VAT_FB}%): +{thue:,}đ\n"
-        f"💰 TỔNG CHI PHÍ: {tong_t + thue:,}đ | 💬 {du_lieu['tong_mess_tk']} mess\n\n"
-        f"{tao_bang_gom_cum_text(tk_info['ten'], du_lieu['cum_list'], tong_t)}"
+        f"📅 Kỳ: {nhan_ky_ngay(du_lieu['since_date'], du_lieu['until_date'])} | Cập nhật: {du_lieu['thoi_diem_cap_nhat']}\n"
+        f"🔥 QC: {tien_vnd(tong_t)} | 🧾 VAT ({THUE_VAT_FB}%): +{tien_vnd(thue)} ➔ sau VAT {tien_vnd(tong_t + thue)}\n"
+        f"💬 {du_lieu['tong_mess_tk']} mess | giá/mess QC {tien_vnd(gia_mess(tong_t, du_lieu['tong_mess_tk'], sau_vat=False))} | "
+        f"sau VAT {tien_vnd(gia_mess(tong_t, du_lieu['tong_mess_tk']))} (KPI sau VAT {KPI_MESS:,}đ)\n"
+        + ("⚠️ " + "\n⚠️ ".join(canh_bao) + "\n" if canh_bao else "")
+        + f"\n{tao_bang_gom_cum_text(tk_info['ten'], du_lieu['cum_list'], tong_t)}"
     )
     nut = tao_khung_thoi_gian_chuan(f"TK|{tk_idx}", tg, f"TK_{tk_idx}")
     if du_lieu["so_camp_co_tieu_tien"] > 0:
@@ -1604,98 +1735,222 @@ def hien_man_hinh_tai_khoan(cid, tk_idx, tg="today", msg_id=None, can_tai_lai=Tr
     gui_hoac_sua_menu(cid, tom_tat, nut, msg_id)
 
 
+
+def tong_hop_bm_tu_ket_qua(ket_qua_tk):
+    """Gom kết quả từng tài khoản thành tổng BM (chỉ VND), theo cụm và campaign."""
+    tong = {"spend": 0.0, "mess": 0, "cmt": 0, "cum": {}, "camps": [],
+            "ngoai_te": [], "bat_thuong": [], "active_0_chi": 0}
+    for tk_idx, tk_info in BO_NHO_BM.items():
+        du_lieu = ket_qua_tk.get(tk_idx)
+        if du_lieu is None:
+            continue
+        tong["bat_thuong"].extend(canh_bao_tai_khoan(tk_info))
+        n0 = len(du_lieu.get("ds_camp_active_0_chi", []))
+        if n0:
+            tong["active_0_chi"] += n0
+            tong["bat_thuong"].append(f"{tk_info['ten']}: {n0} campaign đang bật nhưng 0 chi tiêu trong kỳ")
+        if tk_info.get("currency", "VND") != "VND":
+            tong["ngoai_te"].append((tk_info, du_lieu["tong_tien_tk"], du_lieu["tong_mess_tk"]))
+            continue
+        tong["spend"] += du_lieu["tong_tien_tk"]
+        tong["mess"] += du_lieu["tong_mess_tk"]
+        tong["cmt"] += du_lieu.get("tong_cmt_tk", 0)
+        for c_gr in du_lieu["cum_list"]:
+            g = tong["cum"].setdefault(c_gr["ten_cum"], {"ten_cum": c_gr["ten_cum"], "chi_tieu": 0.0, "tin_nhan": 0, "binh_luan": 0})
+            g["chi_tieu"] += c_gr["chi_tieu"]; g["tin_nhan"] += c_gr["tin_nhan"]; g["binh_luan"] += c_gr["binh_luan"]
+        for camp in du_lieu["camps_list"]:
+            tong["camps"].append({**camp, "ten_tk": tk_info["ten"]})
+    return tong
+
+
+def tai_tong_hop_bm(since_ymd, until_ymd):
+    """Quét toàn BM một kỳ (dùng cache insights) để so sánh kỳ trước/TB7."""
+    ket_qua_tk = {}
+    with ThreadPoolExecutor(max_workers=6) as executor:
+        f_map = {executor.submit(tai_du_lieu_5_tang, t["id"], "custom", since_ymd, until_ymd, True, t.get("currency", "VND")): idx
+                 for idx, t in BO_NHO_BM.items()}
+        for fut in as_completed(f_map):
+            ket_qua_tk[f_map[fut]] = fut.result()
+    return tong_hop_bm_tu_ket_qua(ket_qua_tk)
+
+
+def dong_so_sanh_ky(nhan, hien, truoc, so_ngay_truoc=1):
+    """Một dòng so sánh chi sau VAT/mess/giá mess sau VAT. truoc là tổng của so_ngay_truoc ngày -> quy về /ngày nếu >1."""
+    if truoc is None:
+        return f"• {nhan}: chưa lấy được dữ liệu so sánh"
+    chi_h = chi_sau_vat(hien["spend"]); mess_h = hien["mess"]
+    chi_t = chi_sau_vat(truoc["spend"]) / so_ngay_truoc
+    mess_t = truoc["mess"] / so_ngay_truoc
+    gia_h = gia_mess(hien["spend"], mess_h)
+    gia_t = gia_mess(truoc["spend"], truoc["mess"])
+    return (f"• {nhan}: chi sau VAT {dinh_dang_bien_dong(chi_h, chi_t)} | mess {dinh_dang_bien_dong(mess_h, mess_t)} | "
+            f"giá/mess sau VAT {dinh_dang_bien_dong(gia_h, gia_t)}")
+
+
+def xep_hang_cum(tong_hien, tong_tb7=None):
+    """(cần xử lý xếp theo tiền vượt KPI, điểm sáng đạt KPI+đủ mẫu+ổn định TB7)."""
+    cum_tb7 = (tong_tb7 or {}).get("cum", {})
+    can_xu_ly, diem_sang = [], []
+    for g in tong_hien["cum"].values():
+        spend, mess = g["chi_tieu"], g["tin_nhan"]
+        if not du_mau_ket_luan(spend, mess):
+            continue
+        vuot = tien_vuot_kpi(spend, mess)
+        if vuot > 0:
+            can_xu_ly.append({**g, "vuot_kpi": vuot})
+        elif mess > 0 and gia_mess(spend, mess) <= KPI_MESS:
+            g7 = cum_tb7.get(g["ten_cum"])
+            on_dinh = bool(g7 and g7["tin_nhan"] >= MAU_TOI_THIEU_MESS
+                           and gia_mess(g7["chi_tieu"], g7["tin_nhan"]) <= KPI_MESS)
+            diem_sang.append({**g, "on_dinh_tb7": on_dinh})
+    can_xu_ly.sort(key=lambda x: -x["vuot_kpi"])
+    diem_sang.sort(key=lambda x: (not x["on_dinh_tb7"], -x["tin_nhan"]))
+    return can_xu_ly, diem_sang
+
+
+def dong_so_du_thap(tong_tb7, tong_hien=None):
+    """Số dư cụm từ Sheet + chi TB/ngày (TB7 sau VAT, fallback kỳ hiện tại) -> còn mấy ngày."""
+    du_lieu_sd = lay_du_lieu_so_du_sheet()
+    if not du_lieu_sd:
+        return ["• Số dư cụm: chưa đọc được từ Sheet"]
+    lines = []
+    for c in du_lieu_sd.get("clusters", []):
+        ten = str(c.get("name", "")).upper()
+        con_lai = float(c.get("conLai", 0) or 0)
+        g7 = (tong_tb7 or {}).get("cum", {}).get(ten)
+        if g7 and g7["chi_tieu"] > 0:
+            chi_tb = chi_sau_vat(g7["chi_tieu"]) / 7
+        elif tong_hien and tong_hien["cum"].get(ten, {}).get("chi_tieu", 0) > 0:
+            chi_tb = chi_sau_vat(tong_hien["cum"][ten]["chi_tieu"])
+        else:
+            chi_tb = 0
+        runway = dong_so_du_runway(con_lai, chi_tb)
+        so_ngay, _, _ = tinh_so_ngay_con_lai(con_lai, chi_tb)
+        if con_lai < 0 or (so_ngay is not None and so_ngay <= NGUONG_CANH_BAO_SO_DU_NGAY) or not runway:
+            lines.append(f"• Cụm [{ten}]: còn {tien_vnd(con_lai)}" + (f", {runway}" if runway else " (chưa có chi TB để ước ngày)"))
+    return lines or ["• Số dư cụm: tất cả còn trên ngưỡng cảnh báo 3 ngày"]
+
+
 # ==============================================================================
 # 6. BÁO CÁO ĐỊNH KỲ 8H SÁNG & BÁO CÁO TỔNG KÈM AI THỰC CHIẾN
 # ==============================================================================
+
 def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_date=None, until_date=None, nhan_tuy_chinh=None, msg_id=None):
+    """Báo cáo tổng một tin: tổng BM (VND), so kỳ trước/TB7, tiền vượt KPI, điểm sáng,
+    số dư theo ngày, bất thường, trạng thái Sheet. Sheet lỗi vẫn gửi Telegram.
+    Báo cáo 8h đồng bộ lại 3 ngày gần nhất; DONE do caller đánh dấu sau khi hàm này gửi xong."""
     global BO_NHO_BM
     BO_NHO_BM = quet_danh_sach_tai_khoan()
-
     if not (since_date and until_date):
         since_date, until_date = xac_dinh_khoang_ngay_tu_preset(khoang_tg)
-
     ten_ky = nhan_tuy_chinh or lay_nhan_ky_du_lieu(khoang_tg)
-    tieu_de_buoi = f"☀️ BÁO CÁO 8H SÁNG & ĐỒNG BỘ SHEET ({ten_ky})" if la_tu_dong_dinh_ky else f"📊 BÁO CÁO TỔNG & AI THỰC CHIẾN ({ten_ky})"
+    tieu_de = (f"☀️ BÁO CÁO ADS 8H SÁNG ({ten_ky})" if la_tu_dong_dinh_ky
+               else f"📊 BÁO CÁO TỔNG & AI THỰC CHIẾN ({ten_ky})")
+
+    if la_tu_dong_dinh_ky:
+        sync_since = (datetime.strptime(until_date, "%Y-%m-%d").date() - timedelta(days=2)).isoformat()
+    else:
+        sync_since = since_date
 
     ket_qua_tk = {}
     with ThreadPoolExecutor(max_workers=6) as executor:
-        f_sheet = executor.submit(dong_bo_khoang_ngay_len_sheet, since_date, until_date)
-        f_map = {
-            executor.submit(tai_du_lieu_5_tang, tk_info["id"], khoang_tg, since_date, until_date): tk_idx
-            for tk_idx, tk_info in BO_NHO_BM.items()
-        }
+        f_sheet = executor.submit(dong_bo_khoang_ngay_len_sheet, sync_since, until_date)
+        f_map = {executor.submit(tai_du_lieu_5_tang, t["id"], khoang_tg, since_date, until_date, True, t.get("currency", "VND")): idx
+                 for idx, t in BO_NHO_BM.items()}
         loi_tk = []
         for fut in as_completed(f_map):
-            tk_idx = f_map[fut]
+            idx = f_map[fut]
             try:
-                ket_qua_tk[tk_idx] = fut.result()
+                ket_qua_tk[idx] = fut.result()
             except Exception as e:
-                loi_tk.append(f"{BO_NHO_BM[tk_idx].get('ten', tk_idx)}: {_che_secret(e)}")
-        ok_sheet, msg_sheet = f_sheet.result()
+                loi_tk.append(f"{BO_NHO_BM[idx].get('ten', idx)}: {_che_secret(e)}")
         if loi_tk:
             raise LoiFB("Lỗi Facebook API ở tài khoản: " + " | ".join(loi_tk))
-        if la_tu_dong_dinh_ky and not ok_sheet:
-            raise RuntimeError(msg_sheet)
+        try:
+            ok_sheet, msg_sheet = f_sheet.result()
+        except Exception as e:
+            ok_sheet, msg_sheet = False, f"⚠️ Sheet chưa đồng bộ: {_che_secret(e)}"
+    if not ok_sheet:
+        msg_sheet = "📥 Sheet: CHƯA đồng bộ. " + msg_sheet
 
-    tong_qc_bm, tong_mess_bm = 0, 0
-    cac_khoi_tk = []
-    du_lieu_ai_toan_bm = []
+    tong_hien = tong_hop_bm_tu_ket_qua(ket_qua_tk)
+    (truoc_since, truoc_until), (tb7_since, tb7_until), so_ngay_ky = khoang_ky_truoc(since_date, until_date)
+    tong_truoc = tong_tb7 = None
+    loi_so_sanh = ""
+    if so_ngay_ky <= 31:
+        try:
+            tong_truoc = tai_tong_hop_bm(truoc_since, truoc_until)
+            tong_tb7 = tai_tong_hop_bm(tb7_since, tb7_until)
+        except Exception as e:
+            loi_so_sanh = f"⚠️ Chưa lấy được dữ liệu so sánh kỳ trước/TB7: {_che_secret(e)}"
+            log(loi_so_sanh)
+    can_xu_ly, diem_sang = xep_hang_cum(tong_hien, tong_tb7)
 
-    for tk_idx, tk_info in BO_NHO_BM.items():
-        du_lieu = ket_qua_tk[tk_idx]
-        if du_lieu["so_camp_co_tieu_tien"] > 0:
-            tong_qc = du_lieu["tong_tien_tk"]
-            thue_tk = int(tong_qc * (THUE_VAT_FB / 100.0))
-            tong_cp = tong_qc + thue_tk
-            gia_tb = int(tong_qc / du_lieu["tong_mess_tk"]) if du_lieu["tong_mess_tk"] > 0 else 0
-
-            tong_qc_bm += tong_qc
-            tong_mess_bm += du_lieu["tong_mess_tk"]
-
-            bang_gon = tao_bang_gom_cum_text(tk_info["ten"], du_lieu["cum_list"], tong_qc)
-            chi_tiet_3_tang = tao_du_lieu_3_tang_cho_ai(du_lieu)
-            du_lieu_ai_toan_bm.append(f"=== TÀI KHOẢN: {tk_info['ten']} ===\n{chi_tiet_3_tang}")
-
-            if la_tu_dong_dinh_ky:
-                nhan_xet_tk = gemini_danh_gia_chuyen_sau(f"{tk_info['ten']} ({ten_ky})", chi_tiet_3_tang)
-                mo_dau = (
-                    f"{tieu_de_buoi}\n"
-                    f"💳 TK: {tk_info['ten']}\n"
-                    f"🔥 Chi phí QC: {tong_qc:,}đ | 🧾 Thuế ({THUE_VAT_FB}%): +{thue_tk:,}đ\n"
-                    f"💰 TỔNG CHI PHÍ: {tong_cp:,}đ | 💬 {du_lieu['tong_mess_tk']} mess ({gia_tb:,}đ/m)\n\n"
-                )
-                gui_hoac_sua_menu(CHAT_ID, mo_dau + bang_gon + "\n\n" + nhan_xet_tk, giu_co_dinh=True)
-            else:
-                cac_khoi_tk.append(
-                    f"💳 {tk_info['ten']}: QC {tong_qc:,}đ + Thuế {thue_tk:,}đ ➔ Tổng {tong_cp:,}đ | 💬 {du_lieu['tong_mess_tk']}m ({gia_tb:,}đ/m)\n{bang_gon}"
-                )
-
-    if la_tu_dong_dinh_ky:
-        if tong_qc_bm == 0:
-            gui_hoac_sua_menu(CHAT_ID, f"{tieu_de_buoi}\nℹ️ Chưa có tài khoản nào phát sinh chi tiêu trong kỳ [{ten_ky}].", giu_co_dinh=True)
-        gui_hoac_sua_menu(CHAT_ID, msg_sheet, giu_co_dinh=True)
-        return
-
-    nut_quay_lai = [
-        [{"text": "📊 Đổi Khung Thời Gian Báo Cáo", "callback_data": "MENU_REPORT"}],
-        [{"text": "💰 Sang Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}, {"text": "💳 DS Tài Khoản", "callback_data": "MENU_ACCOUNTS"}],
+    spend, mess = tong_hien["spend"], tong_hien["mess"]
+    lines = [
+        tieu_de,
+        f"📅 Kỳ: {nhan_ky_ngay(since_date, until_date)} | Số tạm chốt lúc {lay_gio_viet_nam().strftime('%H:%M %d/%m/%Y')}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        "🏦 TỔNG BM (VND)",
+        f"• QC {tien_vnd(spend)} + VAT {tien_vnd(spend * THUE_VAT_FB / 100.0)} ➔ sau VAT {tien_vnd(chi_sau_vat(spend))}",
+        f"• {mess:,} mess | giá/mess QC {tien_vnd(gia_mess(spend, mess, sau_vat=False))} | sau VAT {tien_vnd(gia_mess(spend, mess))} "
+        f"(KPI sau VAT {KPI_MESS:,}đ) | {tong_hien['cmt']:,} cmt | vượt KPI tổng {tien_vnd(tien_vuot_kpi(spend, mess))}",
     ]
-    if tong_qc_bm == 0:
-        gui_hoac_sua_menu(CHAT_ID, f"{tieu_de_buoi}\nℹ️ Chưa có phát sinh chi tiêu trong kỳ [{ten_ky}].\n\n{msg_sheet}", nut_quay_lai, msg_id)
-        return
+    if tong_truoc is not None:
+        # Kỳ hiện tại quy về /ngày khi kỳ >1 ngày để so công bằng với TB7/ngày.
+        hien_ngay = {"spend": spend / so_ngay_ky, "mess": mess / so_ngay_ky}
+        lines.append(dong_so_sanh_ky("So kỳ trước", hien_ngay, {"spend": tong_truoc["spend"] / so_ngay_ky, "mess": tong_truoc["mess"] / so_ngay_ky}))
+        lines.append(dong_so_sanh_ky("So TB 7 ngày/ngày", hien_ngay, tong_tb7, so_ngay_truoc=7))
+    elif loi_so_sanh:
+        lines.append(loi_so_sanh)
 
-    thue_bm = int(tong_qc_bm * (THUE_VAT_FB / 100.0))
-    nhan_xet_chung = gemini_danh_gia_chuyen_sau(f"Toàn bộ tài khoản ({ten_ky})", "\n\n".join(du_lieu_ai_toan_bm))
-    noi_dung_gop = (
-        f"{tieu_de_buoi}\n"
-        f"🔥 Tổng QC: {tong_qc_bm:,}đ + Thuế: {thue_bm:,}đ ➔ Tổng: {tong_qc_bm + thue_bm:,}đ | 💬 {tong_mess_bm} mess\n"
-        f"{msg_sheet}\n"
-        f"━━━━━━━━━━━━━━━━━━━━\n\n"
-        + "\n\n".join(cac_khoi_tk)
-        + "\n\n"
-        + nhan_xet_chung
-    )
-    gui_hoac_sua_menu(CHAT_ID, noi_dung_gop, nut_quay_lai, msg_id)
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append("🔴 CẦN XỬ LÝ (theo tiền vượt KPI, đủ mẫu)")
+    if can_xu_ly:
+        for g in can_xu_ly[:5]:
+            lines.append(f"• Cụm [{g['ten_cum']}]: sau VAT {tien_vnd(chi_sau_vat(g['chi_tieu']))}, {g['tin_nhan']} mess, "
+                         f"giá/mess sau VAT {tien_vnd(gia_mess(g['chi_tieu'], g['tin_nhan']))}, vượt KPI {tien_vnd(g['vuot_kpi'])}")
+    else:
+        lines.append("• Không cụm nào vượt KPI ở mẫu đủ lớn.")
+    lines.append("🟢 ĐIỂM SÁNG / ỨNG VIÊN TĂNG VỐN")
+    if diem_sang:
+        for g in diem_sang[:3]:
+            on_dinh = ", ổn định TB7" if g["on_dinh_tb7"] else ""
+            lines.append(f"• Cụm [{g['ten_cum']}]: {g['tin_nhan']} mess, giá/mess sau VAT {tien_vnd(gia_mess(g['chi_tieu'], g['tin_nhan']))}{on_dinh}")
+    else:
+        lines.append("• Chưa cụm nào đạt KPI với mẫu đủ lớn.")
+    lines.append("💰 SỐ DƯ THẤP (theo ngày chạy còn lại)")
+    lines.extend(dong_so_du_thap(tong_tb7, tong_hien))
+    if tong_hien["bat_thuong"] or tong_hien["ngoai_te"]:
+        lines.append("⚠️ BẤT THƯỜNG")
+        lines.extend(f"• {x}" for x in tong_hien["bat_thuong"][:8])
+        for tk_info, sp, ms in tong_hien["ngoai_te"]:
+            lines.append(f"• {tk_info['ten']} ({tk_info.get('currency')}): chi {sp:,.2f} {tk_info.get('currency')}, {ms} mess — không cộng tổng VND")
+    lines.append("━━━━━━━━━━━━━━━━━━━━")
+    lines.append(msg_sheet)
+    lines.append(f"ℹ️ {DINH_NGHIA_MESS}. ⚪/chưa đủ mẫu: chi sau VAT < {MAU_TOI_THIEU_CHI_SAU_VAT:,}đ và mess < {MAU_TOI_THIEU_MESS}.")
+
+    # AI một lần cho toàn BM: báo cáo tay luôn chạy; 8h chỉ khi có việc cần xử lý/bất thường.
+    can_ai = (not la_tu_dong_dinh_ky) or bool(can_xu_ly or tong_hien["bat_thuong"])
+    if can_ai and spend > 0:
+        du_lieu_ai = "\n\n".join(
+            f"=== {BO_NHO_BM[idx]['ten']} ===\n{tao_du_lieu_3_tang_cho_ai(ket_qua_tk[idx])}"
+            for idx in BO_NHO_BM if BO_NHO_BM[idx].get("currency", "VND") == "VND" and ket_qua_tk[idx]["tong_tien_tk"] > 0)
+        tom_tat_ai = "\n".join(lines)
+        nhan_xet = gemini_danh_gia_chuyen_sau(f"Toàn BM ({ten_ky})", tom_tat_ai + "\n\n" + du_lieu_ai)
+        lines.append("━━━━━━━━━━━━━━━━━━━━")
+        lines.append(nhan_xet)
+
+    nut = [
+        [{"text": "💳 Chi Tiết Tài Khoản", "callback_data": "MENU_ACCOUNTS"},
+         {"text": "💰 Rà Soát Ngân Sách", "callback_data": "MENU_AUDIT"}],
+        [{"text": "💰 Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"},
+         {"text": "📊 Báo Cáo Tổng", "callback_data": "MENU_REPORT"}],
+    ]
+    if la_tu_dong_dinh_ky:
+        gui_hoac_sua_menu(CHAT_ID, "\n".join(lines), nut, giu_co_dinh=True)
+    else:
+        gui_hoac_sua_menu(CHAT_ID, "\n".join(lines), nut, msg_id)
 
 
 def da_bao_cao_xuyen_phien(ma_ngay_gio):
@@ -2120,9 +2375,13 @@ def khoi_dong():
         log(f"Không cài được menu Telegram (bỏ qua): {_che_secret(e)}")
     kiem_tra_han_fb_token()
     if os.environ.get("EVENT_NAME") == "workflow_dispatch":
+        che_do_input = (os.environ.get("CHE_DO_INPUT") or "menu").strip().lower()
         try:
             gui_ban_phim_co_dinh(CHAT_ID)
-            hien_luong_1_ds_tai_khoan(CHAT_ID)
+            if che_do_input in ("today", "yesterday"):
+                chay_bao_cao_tu_dong(che_do_input, la_tu_dong_dinh_ky=False)
+            else:
+                hien_luong_1_ds_tai_khoan(CHAT_ID)
         except Exception as e:
             log(f"Lỗi khởi tạo màn hình tài khoản: {_che_secret(e)}")
             gui_canh_bao_telegram(f"⚠️ Bot khởi động nhưng chưa đọc được dữ liệu Facebook: {_che_secret(e)}\nBot vẫn đang chờ lệnh, hãy kiểm tra FB_ACCESS_TOKEN.")
