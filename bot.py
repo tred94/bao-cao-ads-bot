@@ -177,6 +177,8 @@ DANH_SACH_MODEL_GEMINI = None
 TRANG_THAI_LICH = {}
 KY_TUY_CHINH = None
 DA_BAO_CAO_TRONG_PHIEN = set()
+# Phần báo cáo 8h đã gửi trong phiên (tin tổng / từng tài khoản) để retry không gửi trùng.
+PHAN_BAO_CAO_DA_GUI = set()
 
 DASHBOARD_MSG_ID = {}
 ANCHOR_KEYBOARD_ID = {}
@@ -1558,18 +1560,31 @@ def goi_openai_gpt(prompt_text):
 
 
 def gemini_danh_gia_chuyen_sau(tieu_de, du_lieu_text, chon_ai=None):
+    """Nhận xét AI kiểu cũ (thực chiến, 3 phần) nhưng đầu vào là số Top 5:
+    ngày VN, KPI sau VAT, tiền vượt KPI, mẫu tối thiểu, không reach/frequency cấp gom."""
     prompt = (
-        f"Phân tích dữ liệu Ads [{tieu_de}]. Chuẩn: ngày Việt Nam, KPI <= {KPI_MESS:,}đ/mess SAU VAT. "
-        f"{DINH_NGHIA_MESS}.\n{du_lieu_text}\n\n"
+        f"Phân tích dữ liệu Ads thực chiến [{tieu_de}] (chuẩn: ngày Việt Nam, KPI <= {KPI_MESS:,}đ/mess SAU VAT). "
+        f"{DINH_NGHIA_MESS}:\n"
+        f"{du_lieu_text}\n\n"
         "QUY TẮC BẮT BUỘC:\n"
         "- Chỉ dùng đúng số bot đã cấp ở trên, KHÔNG tự tính lại, không bịa số. Thiếu dữ liệu thì nói thiếu.\n"
+        "- Mọi giá/mess, KPI và tiền vượt KPI xét SAU VAT như số đã cấp; cấm quay lại giá/mess chưa VAT để kết luận.\n"
         "- Nhóm ghi CHƯA đủ mẫu: chỉ nói chưa đủ mẫu, cấm kết luận lỗ/đạt KPI, cấm đề xuất tắt/tăng vốn.\n"
-        "- Không dùng reach/frequency cấp cụm/campaign (bot không cấp vì cộng trùng).\n"
-        "- CẤM văn vở, CẤM dấu sao (*) hoặc dấu thăng (#). Gạch đầu dòng ngắn, nêu tên + số cụ thể:\n\n"
-        f"🟢 1. ĐIỂM SÁNG (đạt KPI sau VAT, đủ mẫu): tên, tiền sau VAT, mess, giá/mess sau VAT, CTR, CR ➔ giữ/tăng vốn bao nhiêu %.\n"
-        "🔴 2. CẦN XỬ LÝ (xếp theo tiền vượt KPI bot đã tính): tên, tiền vượt KPI, chẩn đoán từ CTR/Hook/CR/CPM đã cấp "
-        "(CTR<1.2% hoặc Hook<20%: đầu video/thumb; CTR cao mà CR<10%: kịch bản chat; CPM>120k: tệp đắt).\n"
-        "⚡ 3. HÀNH ĐỘNG: TẮT/GIẢM (tên + tiền vượt KPI tiết kiệm được) | TĂNG VỐN (tên) | SỬA CONTENT/CHAT (1 dòng)."
+        "- Không dùng reach/frequency cấp cụm/campaign (bot không cấp vì cộng trùng người).\n"
+        "- CẤM văn vở mở bài/kết bài, CẤM dùng dấu sao (*) hoặc dấu thăng (#).\n"
+        "- Đi thẳng vào gạch đầu dòng ngắn gọn, nêu đích danh Tên Cụm/Camp/Nhóm kèm con số cụ thể:\n\n"
+        f"🟢 1. ĐIỂM SÁNG HIỆU QUẢ (ĐẠT KPI <= {KPI_MESS:,}đ/m SAU VAT, ĐỦ MẪU):\n"
+        "• Chỉ rõ Cụm/Camp/Nhóm nào đang gánh team (nêu tiền sau VAT, số Mess, giá/mess sau VAT, CTR, CR) "
+        "➔ Khuyến nghị giữ hoặc tăng bao nhiêu % vốn.\n\n"
+        "🔴 2. BẮT BỆNH CỤM / CAMP ĐẮT HOẶC 0 MESS (CHỈ RÕ NGUYÊN NHÂN SỐ LIỆU):\n"
+        "• Nêu tên Camp/Nhóm vượt KPI (kèm tiền vượt KPI bot đã tính, xếp tiền vượt lớn trước), chẩn đoán chính xác nguyên nhân dựa trên chỉ số:\n"
+        "  + Nếu CTR < 1.2% hoặc Hook3s < 20%: Lỗi 3 giây đầu video / ảnh thumb không hút.\n"
+        "  + Nếu CTR cao (> 2%) nhưng CR nhắn tin thấp (< 10%): Khách có bấm vào nhưng kịch bản câu chào tự động chưa chốt được inbox.\n"
+        "  + Nếu CPM quá đắt (> 120k): Tệp hẹp hoặc bão hòa nội dung.\n\n"
+        "⚡ 3. CHỐT LỆNH HÀNH ĐỘNG NGAY:\n"
+        "• TẮT NGAY: [Liệt kê tên Camp/Nhóm cần tắt + tiền vượt KPI tiết kiệm được].\n"
+        "• TĂNG VỐN / NHÂN NHÓM: [Liệt kê tên Camp/Nhóm cần dồn ngân sách].\n"
+        "• SỬA CONTENT / KỊCH BẢN CHAT: [Ghi 1 dòng ngắn gọn]."
     )
     if (chon_ai or AI_UU_TIEN) == "chatgpt":
         return goi_openai_gpt(prompt) or goi_gemini_api(prompt) or "⚠️ Không kết nối được AI."
@@ -1836,9 +1851,10 @@ def dong_so_du_thap(tong_tb7, tong_hien=None):
 # ==============================================================================
 
 def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_date=None, until_date=None, nhan_tuy_chinh=None, msg_id=None):
-    """Báo cáo tổng một tin: tổng BM (VND), so kỳ trước/TB7, tiền vượt KPI, điểm sáng,
-    số dư theo ngày, bất thường, trạng thái Sheet. Sheet lỗi vẫn gửi Telegram.
-    Báo cáo 8h đồng bộ lại 3 ngày gần nhất; DONE do caller đánh dấu sau khi hàm này gửi xong."""
+    """Báo cáo: tin tổng Top 5 (tổng BM VND, so kỳ trước/TB7, tiền vượt KPI, điểm sáng,
+    số dư theo ngày, bất thường, trạng thái Sheet) rồi từng tài khoản một tin kèm
+    nhận xét AI kiểu cũ riêng tài khoản. Sheet lỗi vẫn gửi Telegram.
+    Báo cáo 8h đồng bộ lại 3 ngày gần nhất; DONE do caller đánh dấu sau khi hàm này gửi xong toàn bộ."""
     global BO_NHO_BM
     BO_NHO_BM = quet_danh_sach_tai_khoan()
     if not (since_date and until_date):
@@ -1930,16 +1946,19 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
     lines.append(msg_sheet)
     lines.append(f"ℹ️ {DINH_NGHIA_MESS}. ⚪/chưa đủ mẫu: chi sau VAT < {MAU_TOI_THIEU_CHI_SAU_VAT:,}đ và mess < {MAU_TOI_THIEU_MESS}.")
 
-    # AI một lần cho toàn BM: báo cáo tay luôn chạy; 8h chỉ khi có việc cần xử lý/bất thường.
-    can_ai = (not la_tu_dong_dinh_ky) or bool(can_xu_ly or tong_hien["bat_thuong"])
-    if can_ai and spend > 0:
-        du_lieu_ai = "\n\n".join(
-            f"=== {BO_NHO_BM[idx]['ten']} ===\n{tao_du_lieu_3_tang_cho_ai(ket_qua_tk[idx])}"
-            for idx in BO_NHO_BM if BO_NHO_BM[idx].get("currency", "VND") == "VND" and ket_qua_tk[idx]["tong_tien_tk"] > 0)
-        tom_tat_ai = "\n".join(lines)
-        nhan_xet = gemini_danh_gia_chuyen_sau(f"Toàn BM ({ten_ky})", tom_tat_ai + "\n\n" + du_lieu_ai)
-        lines.append("━━━━━━━━━━━━━━━━━━━━")
-        lines.append(nhan_xet)
+    # Nhận xét AI kiểu cũ: riêng từng tài khoản (8h và báo cáo tay today/yesterday/custom).
+    # Tin tổng Top 5 ở trên không kèm AI toàn BM nữa; mỗi tài khoản VND có chi tiêu
+    # nhận một tin riêng gồm số liệu + bảng cụm + AI bắt bệnh riêng tài khoản đó.
+    ds_tk_co_chi = [idx for idx in BO_NHO_BM
+                    if BO_NHO_BM[idx].get("currency", "VND") == "VND"
+                    and ket_qua_tk[idx]["tong_tien_tk"] > 0]
+    ds_tk_0_chi = [BO_NHO_BM[idx]["ten"] for idx in BO_NHO_BM
+                   if BO_NHO_BM[idx].get("currency", "VND") == "VND"
+                   and ket_qua_tk[idx]["tong_tien_tk"] <= 0]
+    if ds_tk_0_chi:
+        lines.append("• Tài khoản 0 chi tiêu trong kỳ: " + ", ".join(ds_tk_0_chi))
+    if ds_tk_co_chi:
+        lines.append(f"👇 Nhận xét AI riêng từng tài khoản ({len(ds_tk_co_chi)} tài khoản) ở các tin tiếp theo.")
 
     nut = [
         [{"text": "💳 Chi Tiết Tài Khoản", "callback_data": "MENU_ACCOUNTS"},
@@ -1947,10 +1966,57 @@ def chay_bao_cao_tu_dong(khoang_tg="yesterday", la_tu_dong_dinh_ky=False, since_
         [{"text": "💰 Số Dư Các Cụm", "callback_data": "CHECK_BALANCE"},
          {"text": "📊 Báo Cáo Tổng", "callback_data": "MENU_REPORT"}],
     ]
-    if la_tu_dong_dinh_ky:
-        gui_hoac_sua_menu(CHAT_ID, "\n".join(lines), nut, giu_co_dinh=True)
-    else:
-        gui_hoac_sua_menu(CHAT_ID, "\n".join(lines), nut, msg_id)
+
+    def _gui_phan(khoa_phan, van_ban, nut_phan=None, msg_id_phan=None):
+        # Retry báo cáo 8h trong cùng phiên: phần đã gửi thành công không gửi lại.
+        khoa = (since_date, until_date, khoa_phan)
+        if la_tu_dong_dinh_ky and khoa in PHAN_BAO_CAO_DA_GUI:
+            return
+        if la_tu_dong_dinh_ky:
+            gui_hoac_sua_menu(CHAT_ID, van_ban, nut_phan, giu_co_dinh=True)
+        elif msg_id_phan:
+            gui_hoac_sua_menu(CHAT_ID, van_ban, nut_phan, msg_id_phan)
+        else:
+            gui_hoac_sua_menu(CHAT_ID, van_ban, nut_phan, giu_co_dinh=True)
+        if la_tu_dong_dinh_ky:
+            PHAN_BAO_CAO_DA_GUI.add(khoa)
+
+    # Tin tổng mở đầu; nút bấm để ở tin cuối cùng (tin tài khoản cuối hoặc tin tổng nếu không có).
+    _gui_phan("tong", "\n".join(lines),
+              nut_phan=None if ds_tk_co_chi else nut,
+              msg_id_phan=None if la_tu_dong_dinh_ky else msg_id)
+
+    for thu_tu, idx in enumerate(ds_tk_co_chi, 1):
+        if la_tu_dong_dinh_ky and (since_date, until_date, f"tk:{idx}") in PHAN_BAO_CAO_DA_GUI:
+            continue  # retry: đã gửi tin tài khoản này, không gọi AI lại
+        tk_info, du_lieu = BO_NHO_BM[idx], ket_qua_tk[idx]
+        tong_qc, tong_mess = du_lieu["tong_tien_tk"], du_lieu["tong_mess_tk"]
+        canh_bao = canh_bao_tai_khoan(tk_info)
+        if du_lieu.get("ds_camp_active_0_chi"):
+            canh_bao.append(f"{len(du_lieu['ds_camp_active_0_chi'])} campaign đang bật nhưng 0 chi tiêu trong kỳ: "
+                            + ", ".join(du_lieu["ds_camp_active_0_chi"][:3]))
+        mo_dau = (
+            f"{tieu_de}\n"
+            f"💳 TK {thu_tu}/{len(ds_tk_co_chi)}: {tk_info['ten']}\n"
+            f"📅 Kỳ: {nhan_ky_ngay(since_date, until_date)}\n"
+            f"🔥 Chi phí QC: {tien_vnd(tong_qc)} | 🧾 Thuế ({THUE_VAT_FB}%): +{tien_vnd(tong_qc * THUE_VAT_FB / 100.0)}\n"
+            f"💰 TỔNG SAU VAT: {tien_vnd(chi_sau_vat(tong_qc))} | 💬 {tong_mess} mess "
+            f"(giá/mess QC {tien_vnd(gia_mess(tong_qc, tong_mess, sau_vat=False))} | "
+            f"sau VAT {tien_vnd(gia_mess(tong_qc, tong_mess))}, KPI sau VAT {KPI_MESS:,}đ, "
+            f"vượt KPI {tien_vnd(tien_vuot_kpi(tong_qc, tong_mess))})\n"
+            + ("⚠️ " + "\n⚠️ ".join(canh_bao) + "\n" if canh_bao else "")
+        )
+        bang_gon = tao_bang_gom_cum_text(tk_info["ten"], du_lieu["cum_list"], tong_qc)
+        try:
+            nhan_xet_tk = gemini_danh_gia_chuyen_sau(
+                f"{tk_info['ten']} ({ten_ky})", tao_du_lieu_3_tang_cho_ai(du_lieu))
+            if not nhan_xet_tk or "Không kết nối được AI" in nhan_xet_tk:
+                nhan_xet_tk = "⚠️ AI chưa nhận xét được cho tài khoản này (không kết nối được AI)."
+        except Exception as e:
+            log(f"AI nhận xét lỗi ở tài khoản {tk_info['ten']}: {_che_secret(e)}")
+            nhan_xet_tk = "⚠️ AI chưa nhận xét được cho tài khoản này."
+        _gui_phan(f"tk:{idx}", mo_dau + "\n" + bang_gon + "\n\n" + nhan_xet_tk,
+                  nut_phan=nut if thu_tu == len(ds_tk_co_chi) else None)
 
 
 def da_bao_cao_xuyen_phien(ma_ngay_gio):

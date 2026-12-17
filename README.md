@@ -33,7 +33,7 @@ Mỗi lệnh nạp gửi kèm `request_id` ổn định theo Telegram `update_id
 - **So sánh**: báo cáo tổng/8h so kỳ trước và trung bình 7 ngày/ngày (chi sau VAT, mess, giá/mess sau VAT); cần xử lý xếp theo tiền vượt KPI; điểm sáng cần đạt KPI + đủ mẫu, ghi "ổn định TB7" nếu 7 ngày trước cũng đạt.
 - **Số dư theo ngày**: số dư cụm (Sheet) chia chi TB/ngày (TB7 sau VAT) ra số ngày còn chạy, ngày dự kiến hết và tiền cần nạp cho 7 ngày; cảnh báo khi còn ≤ 3 ngày.
 - **Bất thường**: tài khoản nợ/vô hiệu hóa (`disable_reason`), chạm/gần chạm spend cap, campaign đang bật nhưng 0 chi tiêu trong kỳ. Campaign không theo quy ước tên (tiền tố trước `- | : /` hoặc mã ngắn đầu tên) vào cụm **Chưa phân loại**.
-- **Báo cáo 8h**: một tin tổng duy nhất (AI một lần, chỉ khi có cụm vượt KPI/bất thường), Sheet lỗi vẫn gửi báo cáo và ghi rõ chưa đồng bộ. Chạy tay workflow với `che_do=today|yesterday` gửi báo cáo tương ứng; `menu` mở danh sách tài khoản.
+- **Báo cáo 8h / báo cáo tay**: một tin tổng Top 5 mở đầu, sau đó **mỗi tài khoản VND có chi tiêu một tin riêng** gồm số liệu, bảng cụm và **nhận xét AI kiểu cũ riêng từng tài khoản** (3 phần: Điểm sáng hiệu quả / Bắt bệnh cụm-camp đắt hoặc 0 mess theo ngưỡng CTR/Hook/CR/CPM / Chốt lệnh hành động Tắt ngay–Tăng vốn–Sửa content), nhưng đầu vào vẫn là số Top 5 (KPI sau VAT, tiền vượt KPI, mẫu tối thiểu; AI không tự tính lại, nhóm chưa đủ mẫu không kết luận tắt/tăng vốn). AI lỗi ở một tài khoản thì tin đó vẫn gửi số liệu kèm ghi chú AI chưa nhận xét được. Chi phí AI tăng theo số tài khoản có chi tiêu (mỗi tài khoản một lần gọi). Sheet lỗi vẫn gửi báo cáo và ghi rõ chưa đồng bộ; retry 8h trong cùng phiên không gửi lại phần đã gửi, DONE chỉ đánh dấu sau khi gửi xong toàn bộ. Chạy tay workflow với `che_do=today|yesterday` gửi báo cáo tương ứng; `menu` mở danh sách tài khoản.
 
 ## Đồng bộ Sheet & phần Apps Script cần bổ sung
 
@@ -41,4 +41,4 @@ Mỗi sáng bot đồng bộ lại **3 ngày gần nhất**, gửi cả dòng 0 
 
 Để đối soát thật, Apps Script cần: (1) ghi đè cả dòng 0 chi trong kỳ; (2) kiểm tra `request_id`/`sync_id` đã xử lý để chống ghi trùng (kể cả lệnh nạp tiền); (3) sau khi ghi, cộng lại tổng trong kỳ và trả `{"status":"success","reconciliation":{"matched":true}}` hoặc `{"matched":false,"diff":...}`. Nếu Apps Script chưa trả `reconciliation`, bot báo rõ "đã gửi, chưa có xác nhận đối soát từ Sheet", không tuyên bố khớp.
 
-Backup trước đợt cải tiến báo cáo: branch `backup/truoc-cai-tien-bao-cao-2026-12-17` (commit `1690872`).
+Backup trước đợt cải tiến báo cáo: branch `backup/truoc-cai-tien-bao-cao-2026-12-17` (commit `1690872`). Backup trước đợt đổi nhận xét AI về kiểu cũ từng tài khoản: branch `backup/truoc-doi-nhan-xet-cu-2026-12-17` (commit `3468bcf`).
